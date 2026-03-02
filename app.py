@@ -16,6 +16,10 @@ from parser import ExcelParser
 from vba_parser import VbaParser
 from cell_utils import generate_cell_description
 from docx_export import build_documentation
+from architecture_extractor import (
+    build_machine_blueprint,
+    render_human_blueprint_markdown,
+)
 
 # =============================================================================
 # CACHED RESOURCE LOADERS
@@ -1297,6 +1301,42 @@ if uploaded_files and uploaded_file is not None:
                 label="📥 Download Markdown Report",
                 data=markdown_report,
                 file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_analysis.md",
+                mime="text/markdown",
+            )
+
+            st.divider()
+            st.subheader("Export Blueprint (Machine)")
+
+            if "machine_blueprint" not in _cache:
+                with st.spinner("Building machine blueprint..."):
+                    _cache["machine_blueprint"] = build_machine_blueprint(parser)
+                    st.session_state.llm_cache = _cache
+
+            machine_blueprint = _cache["machine_blueprint"]
+            blueprint_json = json.dumps(machine_blueprint, indent=2, ensure_ascii=False)
+
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Parameters", len(machine_blueprint.get("parameters", [])))
+            c2.metric("Rules", len(machine_blueprint.get("rules", [])))
+            c3.metric("Measures", len(machine_blueprint.get("measures", [])))
+
+            st.download_button(
+                label="📥 Download Machine Blueprint (.json)",
+                data=blueprint_json,
+                file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_machine_blueprint.json",
+                mime="application/json",
+            )
+
+            if "human_blueprint_md" not in _cache:
+                _cache["human_blueprint_md"] = render_human_blueprint_markdown(
+                    machine_blueprint
+                )
+                st.session_state.llm_cache = _cache
+
+            st.download_button(
+                label="📥 Download Human Blueprint (.md)",
+                data=_cache["human_blueprint_md"],
+                file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_human_blueprint.md",
                 mime="text/markdown",
             )
 
