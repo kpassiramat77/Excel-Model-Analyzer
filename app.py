@@ -670,7 +670,7 @@ def _render_sheet_cell_table(
         sheet_name, connections["feeds_from"], connections["feeds_into"]
     )
     if diagram_bytes:
-        st.image(diagram_bytes, width=500)
+        st.image(diagram_bytes, width=st.session_state.get("diagram_zoom", 600))
 
     # Layer 2: Internal row grouping badges
     n_in = len(structure["input_rows"])
@@ -907,6 +907,16 @@ if uploaded_files and uploaded_file is not None:
             index=_AVAILABLE_MODELS.index(st.session_state.selected_model),
             key="model_selector",
             help="gpt-4.1-mini is the default (fast & cheap). GPT-5 family is the latest generation. Higher models = better quality but slower & costlier.",
+        )
+        st.markdown("---")
+        st.caption("Diagram zoom")
+        st.session_state.diagram_zoom = st.select_slider(
+            "Diagram size",
+            options=[300, 400, 500, 600, 700, 800],
+            value=st.session_state.get("diagram_zoom", 600),
+            format_func=lambda x: {300: "XS", 400: "S", 500: "M", 600: "L", 700: "XL", 800: "Full"}[x],
+            key="diagram_zoom_slider",
+            label_visibility="collapsed",
         )
         st.markdown("---")
 

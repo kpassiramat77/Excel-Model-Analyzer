@@ -9,6 +9,7 @@ from typing import Any
 
 from openpyxl import load_workbook
 from openpyxl.worksheet.worksheet import Worksheet
+from cell_utils import generate_cell_description
 
 
 class ExcelParser:
@@ -1192,6 +1193,72 @@ class ExcelParser:
                 lines.append(f"| {nr['name']} | {nr['sheet'] or 'N/A'} | {nr['address'] or 'N/A'} |")
             lines.append("")
         
+        # Key Findings
+        lines.append("## Key Findings")
+        lines.append("")
+        findings = self.get_key_findings()
+        for finding in findings:
+            lines.append(f"- {finding}")
+        lines.append("")
+
+        # Per-Sheet Breakdown
+        lines.append("## Per-Sheet Breakdown")
+        lines.append("")
+
+        for sheet_name in self.sheet_names:
+            cells = self.cells_by_sheet.get(sheet_name, [])
+            lines.append(f"### {sheet_name}")
+            lines.append("")
+
+            if not cells:
+                tb = getattr(self, "textbox_content", {}).get(sheet_name, [])
+                if tb:
+                    lines.append("**Text Box Content:**")
+                    lines.append("")
+                    for para in tb:
+                        lines.append(f"> {para}")
+                    lines.append("")
+                else:
+                    lines.append("(No cells found in this sheet.)")
+                    lines.append("")
+                continue
+
+            formula_count = sum(1 for c in cells if c.get("formula"))
+            type_counts: dict[str, int] = {}
+            for c in cells:
+                cls = c.get("classification", "")
+                if cls:
+                    type_counts[cls] = type_counts.get(cls, 0) + 1
+
+            summary_parts = [f"{len(cells)} cells", f"{formula_count} formulas"]
+            for t in ["Input", "Calculation", "Lookup", "Label"]:
+                if type_counts.get(t, 0) > 0:
+                    summary_parts.append(f"{type_counts[t]} {t}")
+            deps_of = dependencies.get(sheet_name, [])
+            if deps_of:
+                summary_parts.append(f"References: {', '.join(deps_of)}")
+            lines.append(f"_{' · '.join(summary_parts)}_")
+            lines.append("")
+
+            lines.append("| Cell | Row Label | Type | Readable Formula | Plain English |")
+            lines.append("|------|-----------|------|-----------------|---------------|")
+            max_rows = 150
+            for c in cells[:max_rows]:
+                addr = c.get("address", "")
+                row_lbl = c.get("row_label", "")
+                cls = c.get("classification", "")
+                formula = c.get("formula", "")
+                human = self.humanize_formula(sheet_name, formula) if formula else ""
+                prec = self.get_cell_precedents(sheet_name, addr)
+                desc = generate_cell_description(c, prec)
+                human_escaped = human.replace("|", "\\|")
+                row_lbl_escaped = row_lbl.replace("|", "\\|")
+                desc_escaped = desc.replace("|", "\\|")
+                lines.append(f"| {addr} | {row_lbl_escaped} | {cls} | {human_escaped} | {desc_escaped} |")
+            if len(cells) > max_rows:
+                lines.append(f"| ... | _{len(cells) - max_rows} more rows_ | | | |")
+            lines.append("")
+
         # Footer
         lines.append("---")
         lines.append("")
