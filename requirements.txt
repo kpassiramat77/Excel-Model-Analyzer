@@ -1,3 +1,11 @@
 streamlit
 openpyxl
 pandas
+xlrd
+streamlit-agraph
+networkx
+oletools
+openai
+python-docx
+matplotlib
+streamlit-float

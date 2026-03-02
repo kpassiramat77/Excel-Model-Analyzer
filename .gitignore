@@ -23,3 +23,6 @@ Thumbs.db
 
 # Streamlit
 .streamlit/
+
+# Test data files
+TestFiles/

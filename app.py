@@ -1,49 +1,1432 @@
+import io
+import json
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+
 import pandas as pd
 import streamlit as st
+from openai import OpenAI
+from streamlit_agraph import agraph, Node, Edge, Config
+from streamlit_float import float_init
 
 from parser import ExcelParser
+from vba_parser import VbaParser
+from cell_utils import generate_cell_description
+from docx_export import build_documentation
+
+# =============================================================================
+# CACHED RESOURCE LOADERS
+# =============================================================================
+
+@st.cache_resource(show_spinner="Parsing workbook...")
+def _parse_workbook(_uploaded_file, file_key: str) -> ExcelParser:
+    """Cache the parsed workbook so it survives Streamlit reruns."""
+    _uploaded_file.seek(0)
+    return ExcelParser(_uploaded_file)
 
 
-st.title("Excel Model Analyzer")
+@st.cache_resource
+def _get_openai_client(api_key: str):
+    """Singleton OpenAI client -- reuses HTTP connection pool across calls."""
+    return OpenAI(api_key=api_key)
 
-st.header("1) Upload Excel File")
-uploaded_file = st.file_uploader("Upload a .xlsx file", type=["xlsx"])
 
-if uploaded_file is not None:
+# =============================================================================
+# API KEY FROM SECRETS
+# =============================================================================
+_OPENAI_API_KEY = st.secrets.get("OPENAI_API_KEY", "")
+
+_AVAILABLE_MODELS = [
+    "gpt-4.1-mini",
+    "gpt-4.1-nano",
+    "gpt-4.1",
+    "gpt-4o-mini",
+    "gpt-4o",
+    "gpt-5-nano",
+    "gpt-5-mini",
+    "gpt-5",
+    "gpt-5.1",
+    "gpt-5.2",
+]
+
+if "selected_model" not in st.session_state:
+    st.session_state.selected_model = _AVAILABLE_MODELS[0]
+
+
+def _call_llm(system_msg: str, user_msg: str, max_tokens: int = 800) -> str:
+    """Make an LLM call using the model chosen in the sidebar."""
+    if not _OPENAI_API_KEY:
+        return "[OpenAI API key not configured. Add OPENAI_API_KEY to .streamlit/secrets.toml]"
     try:
-        parser = ExcelParser(uploaded_file)
+        client = _get_openai_client(_OPENAI_API_KEY)
+        response = client.chat.completions.create(
+            model=st.session_state.selected_model,
+            messages=[
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_msg},
+            ],
+            temperature=0.7,
+            max_completion_tokens=max_tokens,
+        )
+        return response.choices[0].message.content.strip()
+    except Exception as e:
+        return f"[LLM error: {e}]"
+
+
+def _call_llm_chat(messages: list[dict[str, str]], max_tokens: int = 1200) -> str:
+    """LLM call that accepts a full message list (for multi-turn chat)."""
+    if not _OPENAI_API_KEY:
+        return "[OpenAI API key not configured. Add OPENAI_API_KEY to .streamlit/secrets.toml]"
+    try:
+        client = _get_openai_client(_OPENAI_API_KEY)
+        response = client.chat.completions.create(
+            model=st.session_state.selected_model,
+            messages=messages,
+            temperature=0.4,
+            max_completion_tokens=max_tokens,
+        )
+        return response.choices[0].message.content.strip()
+    except Exception as e:
+        return f"[LLM error: {e}]"
+
+
+def _stream_llm_chat(messages: list[dict[str, str]], max_tokens: int = 1200):
+    """Stream LLM response chunks for the chat -- yields text fragments."""
+    if not _OPENAI_API_KEY:
+        yield "[OpenAI API key not configured. Add OPENAI_API_KEY to .streamlit/secrets.toml]"
+        return
+    try:
+        client = _get_openai_client(_OPENAI_API_KEY)
+        stream = client.chat.completions.create(
+            model=st.session_state.selected_model,
+            messages=messages,
+            temperature=0.4,
+            max_completion_tokens=max_tokens,
+            stream=True,
+        )
+        for chunk in stream:
+            delta = chunk.choices[0].delta.content
+            if delta:
+                yield delta
+    except Exception as e:
+        yield f"[LLM error: {e}]"
+
+
+import re as _re
+
+def _resolve_mentioned_sheets(question: str, parser: ExcelParser) -> list[str]:
+    """Detect which sheet names appear in the user's question (case-insensitive).
+
+    Also scans for cell-style references like SHEET!A1 or 'SHEET'!A1.
+    Returns a deduplicated list of canonical sheet names.
+    """
+    q_lower = question.lower()
+    mentioned: list[str] = []
+
+    for sn in parser.sheet_names:
+        if sn.lower() in q_lower:
+            mentioned.append(sn)
+
+    ref_pattern = _re.compile(r"['\"]?([A-Za-z0-9_ -]+)['\"]?![A-Z]{1,3}\d+", _re.IGNORECASE)
+    for m in ref_pattern.finditer(question):
+        candidate = m.group(1).strip().strip("'\"")
+        canonical = parser._sheet_name_by_lower.get(candidate.lower())
+        if canonical and canonical not in mentioned:
+            mentioned.append(canonical)
+
+    return mentioned
+
+
+# =============================================================================
+# DEPENDENCY DIAGRAM HELPERS
+# =============================================================================
+
+_ROLE_META: dict[str, dict] = {
+    "docs":         {"color": "#9e9e9e", "label": "Docs",                   "level": 0},
+    "inputs":       {"color": "#43a047", "label": "Inputs & Assumptions",   "level": 1},
+    "calculations": {"color": "#1565c0", "label": "Drivers & Calculations", "level": 2},
+    "statements":   {"color": "#7b1fa2", "label": "Statements",             "level": 3},
+    "outputs":      {"color": "#e65100", "label": "Outputs",                "level": 4},
+}
+
+
+def _build_graph_nodes(
+    parser: ExcelParser,
+    role_map: dict[str, str],
+    include_sheets: set[str] | None = None,
+) -> list[Node]:
+    """Create agraph Nodes styled by role. If *include_sheets* is given, only those."""
+    nodes: list[Node] = []
+    for sn in parser.sheet_names:
+        if include_sheets is not None and sn not in include_sheets:
+            continue
+        role = role_map.get(sn, "calculations")
+        meta = _ROLE_META[role]
+        cells = parser.cells_by_sheet.get(sn, [])
+        formula_count = sum(1 for c in cells if c.get("formula"))
+        cell_count = len(cells)
+        size = 20 if role == "docs" else 28
+        title = f"{sn}\nRole: {meta['label']}\nCells: {cell_count}  Formulas: {formula_count}"
+        nodes.append(
+            Node(
+                id=sn,
+                label=sn,
+                size=size,
+                color=meta["color"],
+                level=meta["level"],
+                font={"color": "#000000", "size": 12},
+                title=title,
+            )
+        )
+    return nodes
+
+
+def _build_graph_edges(
+    weighted_deps: list[dict],
+    min_ref_count: int = 1,
+    top_n_per_node: int | None = None,
+    label_threshold: int = 50,
+) -> list[Edge]:
+    """Create agraph Edges from weighted dependency list with filtering."""
+    filtered = [e for e in weighted_deps if e["ref_count"] >= min_ref_count]
+
+    if top_n_per_node is not None:
+        outgoing: dict[str, list[dict]] = {}
+        incoming: dict[str, list[dict]] = {}
+        for e in filtered:
+            outgoing.setdefault(e["from"], []).append(e)
+            incoming.setdefault(e["to"], []).append(e)
+
+        keep: set[tuple[str, str]] = set()
+        for edges_list in outgoing.values():
+            for e in sorted(edges_list, key=lambda x: -x["ref_count"])[:top_n_per_node]:
+                keep.add((e["from"], e["to"]))
+        for edges_list in incoming.values():
+            for e in sorted(edges_list, key=lambda x: -x["ref_count"])[:top_n_per_node]:
+                keep.add((e["from"], e["to"]))
+        filtered = [e for e in filtered if (e["from"], e["to"]) in keep]
+
+    max_rc = max((e["ref_count"] for e in filtered), default=1)
+    edges: list[Edge] = []
+    for e in filtered:
+        thickness = max(1.0, 6.0 * e["ref_count"] / max_rc)
+        lbl = str(e["ref_count"]) if e["ref_count"] >= label_threshold else ""
+        title = (
+            f"{e['from']} → {e['to']}\n"
+            f"References: {e['ref_count']}\n"
+            f"Example: {e['example_formula'][:80]}"
+        )
+        edges.append(
+            Edge(
+                source=e["from"],
+                target=e["to"],
+                color="#888888",
+                width=thickness,
+                label=lbl,
+                title=title,
+            )
+        )
+    return edges
+
+
+def _get_focus_neighborhood(
+    weighted_deps: list[dict],
+    focus_sheet: str,
+) -> tuple[set[str], list[dict]]:
+    """Return the set of sheets and edge dicts in the 1-hop neighborhood of *focus_sheet*."""
+    neighbors: set[str] = {focus_sheet}
+    relevant: list[dict] = []
+    for e in weighted_deps:
+        if e["from"] == focus_sheet or e["to"] == focus_sheet:
+            neighbors.add(e["from"])
+            neighbors.add(e["to"])
+            relevant.append(e)
+    return neighbors, relevant
+
+
+def _render_dependency_diagram(parser: ExcelParser) -> None:
+    """Full dependency diagram UI with three modes."""
+
+    role_map = parser.classify_sheets_v2()
+    weighted_deps = parser.get_weighted_dependencies()
+    max_ref = max((e["ref_count"] for e in weighted_deps), default=0)
+
+    if not weighted_deps:
+        st.info("No cross-sheet dependencies found in this workbook.")
+        return
+
+    # --- session state for focus ---
+    if "dep_focus_sheet" not in st.session_state:
+        st.session_state.dep_focus_sheet = None
+
+    # --- view selector ---
+    view = st.radio(
+        "View mode",
+        ["Business Flow", "Strength Filter", "Focus"],
+        horizontal=True,
+        key="dep_view_mode",
+    )
+
+    # =====================================================================
+    # BUSINESS FLOW VIEW
+    # =====================================================================
+    if view == "Business Flow":
+        st.session_state.dep_focus_sheet = None
+
+        backbone = st.toggle("Backbone only (top 10 sheets)", value=True, key="dep_backbone")
+
+        if backbone:
+            total_refs: dict[str, int] = {}
+            for e in weighted_deps:
+                total_refs[e["from"]] = total_refs.get(e["from"], 0) + e["ref_count"]
+                total_refs[e["to"]] = total_refs.get(e["to"], 0) + e["ref_count"]
+            top_sheets = set(
+                s for s, _ in sorted(total_refs.items(), key=lambda x: -x[1])[:10]
+            )
+            deps_subset = [e for e in weighted_deps if e["from"] in top_sheets and e["to"] in top_sheets]
+            nodes = _build_graph_nodes(parser, role_map, include_sheets=top_sheets)
+            edges = _build_graph_edges(deps_subset, min_ref_count=1, top_n_per_node=5, label_threshold=50)
+        else:
+            nodes = _build_graph_nodes(parser, role_map)
+            edges = _build_graph_edges(weighted_deps, min_ref_count=10, top_n_per_node=5, label_threshold=50)
+
+        config = Config(
+            width=800,
+            height=500,
+            directed=True,
+            physics=False,
+            hierarchical=True,
+            nodeHighlightBehavior=True,
+            highlightColor="#F7A7A6",
+            collapsible=False,
+            node={"labelProperty": "label"},
+            link={"labelProperty": "label", "renderLabel": True},
+        )
+        clicked = agraph(nodes=nodes, edges=edges, config=config)
+        if clicked:
+            st.session_state.dep_focus_sheet = clicked
+
+    # =====================================================================
+    # STRENGTH FILTER VIEW
+    # =====================================================================
+    elif view == "Strength Filter":
+        st.session_state.dep_focus_sheet = None
+
+        default_val = min(10, max_ref)
+        threshold = st.slider(
+            "Minimum reference count per edge",
+            min_value=1,
+            max_value=max(max_ref, 1),
+            value=default_val,
+            key="dep_strength_slider",
+        )
+        visible_count = sum(1 for e in weighted_deps if e["ref_count"] >= threshold)
+        st.caption(f"{visible_count} edges visible (of {len(weighted_deps)} total)")
+
+        if visible_count == 0:
+            st.warning("No edges meet this threshold. Lower the slider.")
+        else:
+            nodes = _build_graph_nodes(parser, role_map)
+            edges = _build_graph_edges(weighted_deps, min_ref_count=threshold, label_threshold=50)
+            config = Config(
+                width=800,
+                height=500,
+                directed=True,
+                physics=False,
+                hierarchical=True,
+                nodeHighlightBehavior=True,
+                highlightColor="#F7A7A6",
+                collapsible=False,
+                node={"labelProperty": "label"},
+                link={"labelProperty": "label", "renderLabel": True},
+            )
+            clicked = agraph(nodes=nodes, edges=edges, config=config)
+            if clicked:
+                st.session_state.dep_focus_sheet = clicked
+
+    # =====================================================================
+    # FOCUS VIEW
+    # =====================================================================
+    else:
+        focus_options = ["(none)"] + list(parser.sheet_names)
+        current_idx = 0
+        if st.session_state.dep_focus_sheet in parser.sheet_names:
+            current_idx = focus_options.index(st.session_state.dep_focus_sheet)
+        chosen = st.selectbox(
+            "Select a sheet to focus on",
+            focus_options,
+            index=current_idx,
+            key="dep_focus_select",
+        )
+        if chosen != "(none)":
+            st.session_state.dep_focus_sheet = chosen
+        else:
+            st.session_state.dep_focus_sheet = None
+
+        if st.session_state.dep_focus_sheet:
+            focus = st.session_state.dep_focus_sheet
+            neighbor_set, neighbor_edges = _get_focus_neighborhood(weighted_deps, focus)
+            if not neighbor_edges:
+                st.info(f"**{focus}** has no cross-sheet dependencies.")
+            else:
+                nodes = _build_graph_nodes(parser, role_map, include_sheets=neighbor_set)
+                edges = _build_graph_edges(neighbor_edges, min_ref_count=1, label_threshold=0)
+                config = Config(
+                    width=800,
+                    height=450,
+                    directed=True,
+                    physics=False,
+                    hierarchical=True,
+                    nodeHighlightBehavior=True,
+                    highlightColor="#F7A7A6",
+                    collapsible=False,
+                    node={"labelProperty": "label"},
+                    link={"labelProperty": "label", "renderLabel": True},
+                )
+                agraph(nodes=nodes, edges=edges, config=config)
+
+                upstream = [e for e in neighbor_edges if e["to"] == focus]
+                downstream = [e for e in neighbor_edges if e["from"] == focus]
+                c1, c2 = st.columns(2)
+                with c1:
+                    st.markdown(f"**Upstream ({len(upstream)})**")
+                    for e in sorted(upstream, key=lambda x: -x["ref_count"]):
+                        st.write(f"← {e['from']}  ({e['ref_count']} refs)")
+                with c2:
+                    st.markdown(f"**Downstream ({len(downstream)})**")
+                    for e in sorted(downstream, key=lambda x: -x["ref_count"]):
+                        st.write(f"→ {e['to']}  ({e['ref_count']} refs)")
+        else:
+            st.info("Pick a sheet above or click a node in Business Flow / Strength Filter to focus.")
+
+    # --- legend ---
+    legend_items = "  ".join(
+        f'<span style="display:inline-flex;align-items:center;margin-right:14px;">'
+        f'<span style="width:12px;height:12px;border-radius:3px;background:{m["color"]};'
+        f'display:inline-block;margin-right:4px;"></span>{m["label"]}</span>'
+        for m in _ROLE_META.values()
+    )
+    st.markdown(
+        f'<div style="font-size:13px;margin-top:8px;">{legend_items}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def generate_model_summary(parser: ExcelParser) -> str:
+    """LLM: 3-4 sentence plain-English summary of what the model does."""
+    context = parser.get_llm_context()
+    return _call_llm(
+        system_msg="You are a business analyst explaining Excel models in plain English.",
+        user_msg=(
+            "You are given the structure of an Excel workbook. Based on the sheet names, "
+            "column headers, and named ranges below, write a 3-4 sentence summary explaining "
+            "what this model does in business terms.\n\n"
+            "Do not mention cells or formulas. Explain it as if describing the model to a "
+            "non-technical manager.\n\n"
+            f"{context}"
+        ),
+        max_tokens=300,
+    )
+
+
+def generate_group_narratives(parser: ExcelParser, sheet_groups: dict) -> dict[str, str]:
+    """LLM: generate a 2-3 sentence narrative for each group of sheets.
+    
+    Returns dict mapping group name to its narrative description.
+    """
+    context = parser.get_walkthrough_context()
+    group_list = "\n".join(
+        f"- {g['name']}: {', '.join(g['sheets'])}"
+        for g in sheet_groups.get("groups", [])
+    )
+    raw = _call_llm(
+        system_msg="You are a senior business analyst. Respond ONLY with valid JSON.",
+        user_msg=(
+            "You are given an Excel workbook's structure and its sheets grouped by business "
+            "function. For each group, write 2-3 sentences explaining what those sheets do "
+            "together in the model. Mention each sheet name and explain its role. Write as if "
+            "explaining to a new team member. Do not mention cell addresses.\n\n"
+            f"GROUPS:\n{group_list}\n\n"
+            f"WORKBOOK STRUCTURE:\n{context}\n\n"
+            'Return ONLY valid JSON: {"Group Name": "description", ...}'
+        ),
+        max_tokens=1200,
+    )
+    try:
+        cleaned = raw.strip()
+        if cleaned.startswith("```"):
+            cleaned = cleaned.split("\n", 1)[1]
+            if cleaned.endswith("```"):
+                cleaned = cleaned[:-3]
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else {}
+    except (json.JSONDecodeError, IndexError):
+        return {}
+
+
+def generate_sheet_summaries(parser: ExcelParser) -> dict[str, str]:
+    """LLM: generate a 1-2 sentence summary for each sheet.
+    
+    Returns dict mapping sheet name to its summary.
+    """
+    per_sheet_context = "\n\n".join(
+        parser.get_sheet_summary_context(s) for s in parser.sheet_names
+    )
+    raw = _call_llm(
+        system_msg="You are a senior business analyst. Respond ONLY with valid JSON.",
+        user_msg=(
+            "You are given details about each sheet in an Excel workbook. For each sheet, "
+            "write 1-2 sentences explaining what the sheet does and how it fits in the model. "
+            "Mention the key rows/columns. Do not mention cell addresses. Write in plain English.\n\n"
+            f"{per_sheet_context}\n\n"
+            'Return ONLY valid JSON: {"SheetName": "summary", ...}'
+        ),
+        max_tokens=1500,
+    )
+    try:
+        cleaned = raw.strip()
+        if cleaned.startswith("```"):
+            cleaned = cleaned.split("\n", 1)[1]
+            if cleaned.endswith("```"):
+                cleaned = cleaned[:-3]
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else {}
+    except (json.JSONDecodeError, IndexError):
+        return {}
+
+
+def generate_sheet_groups(parser: ExcelParser) -> dict | None:
+    """LLM: group sheets into 3-6 business categories and describe flow between them.
+    
+    Returns a dict like:
+        {"groups": [{"name": "Revenue", "sheets": ["REV_1", "REV_2"]}, ...],
+         "flow": [["Revenue", "Expenses"], ["Expenses", "Financial Statements"], ...]}
+    Or None if the LLM call fails.
+    """
+    context = parser.get_walkthrough_context()
+    raw = _call_llm(
+        system_msg=(
+            "You are a business analyst. You respond ONLY with valid JSON, no markdown, "
+            "no explanation, no code fences."
+        ),
+        user_msg=(
+            "You are given the structure of an Excel workbook including sheet names, their "
+            "column headers, row labels, and dependencies.\n\n"
+            "Group these sheets into 3-6 business categories. Each group should have a short "
+            "business label (e.g., 'Revenue & Sales', 'Operating Costs', 'Financial Statements'). "
+            "Then describe how the groups connect to each other (the data flow).\n\n"
+            "Return ONLY valid JSON in this exact format (no markdown, no code fences):\n"
+            '{"groups": [{"name": "Group Name", "sheets": ["Sheet1", "Sheet2"]}, ...], '
+            '"flow": [["Source Group", "Target Group"], ...]}\n\n'
+            f"{context}"
+        ),
+        max_tokens=600,
+    )
+    try:
+        cleaned = raw.strip()
+        if cleaned.startswith("```"):
+            cleaned = cleaned.split("\n", 1)[1]
+            if cleaned.endswith("```"):
+                cleaned = cleaned[:-3]
+        return json.loads(cleaned)
+    except (json.JSONDecodeError, IndexError):
+        return None
+
+
+def _generate_sheet_connection_diagram(
+    sheet_name: str, feeds_from: list[str], feeds_into: list[str]
+) -> bytes | None:
+    """Render a small horizontal connection diagram and return PNG bytes.
+
+    Layout:  [predecessors] --> [ THIS SHEET ] --> [successors]
+    Returns None if the sheet is isolated (no connections).
+    """
+    if not feeds_from and not feeds_into:
+        return None
+
+    left_count = max(len(feeds_from), 1)
+    right_count = max(len(feeds_into), 1)
+    row_count = max(left_count, right_count)
+
+    fig_h = max(1.6, row_count * 0.55 + 0.6)
+    fig, ax = plt.subplots(figsize=(7, fig_h))
+    ax.set_xlim(0, 10)
+    ax.set_ylim(0, fig_h)
+    ax.axis("off")
+
+    center_x, center_y = 5, fig_h / 2
+    box_w, box_h = 2.2, 0.7
+
+    center_rect = mpatches.FancyBboxPatch(
+        (center_x - box_w / 2, center_y - box_h / 2), box_w, box_h,
+        boxstyle="round,pad=0.12", facecolor="#e3f2fd",
+        edgecolor="#4a6cf7", linewidth=2,
+    )
+    ax.add_patch(center_rect)
+    ax.text(center_x, center_y, sheet_name, ha="center", va="center",
+            fontsize=10, fontweight="bold", color="#1565c0")
+
+    def _draw_side_boxes(names, x_anchor, is_left):
+        if not names:
+            return
+        total_h = len(names) * 0.5 + (len(names) - 1) * 0.08
+        start_y = center_y + total_h / 2 - 0.25
+        sm_w, sm_h = 1.6, 0.42
+        for i, name in enumerate(names):
+            y = start_y - i * 0.58
+            fill = "#e8f5e9" if is_left else "#fff3e0"
+            edge = "#43a047" if is_left else "#fb8c00"
+            txt_c = "#2e7d32" if is_left else "#e65100"
+            rx = x_anchor - sm_w / 2
+            rect = mpatches.FancyBboxPatch(
+                (rx, y - sm_h / 2), sm_w, sm_h,
+                boxstyle="round,pad=0.08", facecolor=fill,
+                edgecolor=edge, linewidth=1.2,
+            )
+            ax.add_patch(rect)
+            label = name if len(name) <= 14 else name[:12] + ".."
+            ax.text(x_anchor, y, label, ha="center", va="center",
+                    fontsize=7.5, fontweight="600", color=txt_c)
+            if is_left:
+                ax.annotate(
+                    "", xy=(center_x - box_w / 2 - 0.05, center_y),
+                    xytext=(x_anchor + sm_w / 2 + 0.05, y),
+                    arrowprops=dict(arrowstyle="->", color="#90a4ae", lw=1.3),
+                )
+            else:
+                ax.annotate(
+                    "", xy=(x_anchor - sm_w / 2 - 0.05, y),
+                    xytext=(center_x + box_w / 2 + 0.05, center_y),
+                    arrowprops=dict(arrowstyle="->", color="#90a4ae", lw=1.3),
+                )
+
+    _draw_side_boxes(feeds_from, 1.5, is_left=True)
+    _draw_side_boxes(feeds_into, 8.5, is_left=False)
+
+    plt.tight_layout(pad=0.2)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight",
+                facecolor="#f8f9fa", edgecolor="none")
+    plt.close(fig)
+    buf.seek(0)
+    return buf.read()
+
+
+def generate_sheet_structure_narrative(
+    parser: ExcelParser, sheet_name: str, structure: dict, connections: dict
+) -> str:
+    """LLM: explain the internal flow of a single sheet in 2-3 sentences."""
+    input_labels = [r["label"] for r in structure["input_rows"] if r["label"]][:10]
+    output_labels = [r["label"] for r in structure["output_rows"] if r["label"]][:10]
+    calc_count = len(structure["calculation_rows"])
+
+    feeds_from = connections["feeds_from"]
+    feeds_into = connections["feeds_into"]
+
+    context = (
+        f"Sheet: {sheet_name}\n"
+        f"Input values ({len(structure['input_rows'])}): {', '.join(input_labels) or '(none with labels)'}\n"
+        f"Calculation cells: {calc_count}\n"
+        f"Output values ({len(structure['output_rows'])}): {', '.join(output_labels) or '(none with labels)'}\n"
+        f"Pulls data from sheets: {', '.join(feeds_from) or 'none (standalone)'}\n"
+        f"Results used by sheets: {', '.join(feeds_into) or 'none (final output)'}\n"
+    )
+
+    return _call_llm(
+        system_msg="You are a business analyst explaining Excel sheets in plain English.",
+        user_msg=(
+            "You are given the internal structure of one Excel sheet. "
+            "Write 2-3 sentences explaining the internal flow of this sheet -- "
+            "what goes in, what gets calculated, and what comes out. "
+            "Use the actual row labels. Do not mention cell addresses.\n\n"
+            f"{context}"
+        ),
+        max_tokens=250,
+    )
+
+
+def _render_sheet_cell_table(
+    parser: ExcelParser,
+    sheet_name: str,
+    key_suffix: str = "",
+    sheet_summary: str = "",
+) -> None:
+    """Render a sheet's cell table with humanized formulas and inline cell details."""
+    if sheet_summary:
+        st.markdown(
+            f'<p style="color: #555; font-size: 0.95em; margin-bottom: 12px;">{sheet_summary}</p>',
+            unsafe_allow_html=True,
+        )
+
+    # ----- NEW: Sheet-level deep dive layers -----
+    connections = parser.get_sheet_connections(sheet_name)
+    structure = parser.get_sheet_internal_structure(sheet_name)
+
+    # Layer 1: Mini connection diagram
+    diagram_bytes = _generate_sheet_connection_diagram(
+        sheet_name, connections["feeds_from"], connections["feeds_into"]
+    )
+    if diagram_bytes:
+        st.image(diagram_bytes, use_container_width=True)
+
+    # Layer 2: Internal row grouping badges
+    n_in = len(structure["input_rows"])
+    n_calc = len(structure["calculation_rows"])
+    n_out = len(structure["output_rows"])
+
+    badges_html = (
+        f'<div style="display:flex; gap:12px; flex-wrap:wrap; margin:8px 0 4px 0;">'
+        f'<span style="background:#e8f5e9; color:#2e7d32; padding:3px 10px; '
+        f'border-radius:12px; font-size:12px; font-weight:600;">'
+        f'{n_in} Input</span>'
+        f'<span style="background:#e3f2fd; color:#1565c0; padding:3px 10px; '
+        f'border-radius:12px; font-size:12px; font-weight:600;">'
+        f'{n_calc} Calculation</span>'
+        f'<span style="background:#fff3e0; color:#e65100; padding:3px 10px; '
+        f'border-radius:12px; font-size:12px; font-weight:600;">'
+        f'{n_out} Output</span>'
+        f'</div>'
+    )
+    st.markdown(badges_html, unsafe_allow_html=True)
+
+    input_labels = [r["label"] for r in structure["input_rows"] if r["label"]][:8]
+    output_labels = [r["label"] for r in structure["output_rows"] if r["label"]][:8]
+    detail_parts = []
+    if input_labels:
+        detail_parts.append(f'<b style="color:#2e7d32;">Inputs:</b> {", ".join(input_labels)}')
+    if output_labels:
+        detail_parts.append(f'<b style="color:#e65100;">Outputs:</b> {", ".join(output_labels)}')
+    if detail_parts:
+        st.markdown(
+            f'<p style="font-size:12px; color:#555; margin:0 0 8px 0;">'
+            f'{" &nbsp;|&nbsp; ".join(detail_parts)}</p>',
+            unsafe_allow_html=True,
+        )
+
+    # Layer 3: LLM structure narrative (cached per sheet)
+    _cache = st.session_state.get("llm_cache", {})
+    narr_key = f"sheet_narrative_{sheet_name}"
+    if narr_key not in _cache:
+        _cache[narr_key] = generate_sheet_structure_narrative(parser, sheet_name, structure, connections)
+        st.session_state.llm_cache = _cache
+    narrative = _cache[narr_key]
+    if narrative and not narrative.startswith("["):
+        st.markdown(
+            f'<div style="background:#fff; border-left:3px solid #4a6cf7; padding:10px 14px; '
+            f'border-radius:6px; font-size:13px; color:#444; line-height:1.6; margin-bottom:12px;">'
+            f'{narrative}</div>',
+            unsafe_allow_html=True,
+        )
+
+    st.markdown("---")
+
+    # ----- Existing: Cell table -----
+    cells = parser.cells_by_sheet.get(sheet_name, [])
+    if not cells:
+        tb = getattr(parser, "textbox_content", {}).get(sheet_name, [])
+        if tb:
+            st.markdown(
+                '<p style="font-size: 12px; font-weight: 600; color: #4a6cf7; '
+                'margin-bottom: 4px;">Text box content found on this sheet:</p>',
+                unsafe_allow_html=True,
+            )
+            st.markdown(
+                '<div style="background: #fff; border-left: 3px solid #4a6cf7; '
+                'padding: 12px 16px; border-radius: 6px; font-size: 13px; '
+                'color: #444; line-height: 1.7; white-space: pre-wrap;">'
+                + "<br>".join(tb)
+                + '</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.caption("No cells found in this sheet.")
+        return
+
+    # Build table rows with humanized formulas
+    rows = []
+    for c in cells:
+        formula = c.get("formula", "")
+        human_formula = parser.humanize_formula(sheet_name, formula) if formula else ""
+
+        # Build inline detail string
+        prec = parser.get_cell_precedents(sheet_name, c["address"])
+        deps = parser.get_cell_dependents(sheet_name, c["address"])
+        detail_parts = []
+        if prec:
+            prec_str = ", ".join(f"{p['sheet']}!{p['address']}" for p in prec[:4])
+            if len(prec) > 4:
+                prec_str += f" +{len(prec)-4} more"
+            detail_parts.append(f"Depends on: {prec_str}")
+        if deps:
+            deps_str = ", ".join(f"{d['sheet']}!{d['address']}" for d in deps[:4])
+            if len(deps) > 4:
+                deps_str += f" +{len(deps)-4} more"
+            detail_parts.append(f"Used by: {deps_str}")
+
+        desc = _generate_cell_description(c, prec)
+
+        rows.append({
+            "Cell": c["address"],
+            "Row Label": c.get("row_label", ""),
+            "Type": c.get("classification", ""),
+            "Pattern": c.get("pattern", ""),
+            "Readable Formula": human_formula,
+            "Plain English": desc,
+            "Dependencies": " | ".join(detail_parts) if detail_parts else "",
+        })
+
+    details_df = pd.DataFrame(rows)
+
+    # Summary line
+    type_counts = details_df["Type"].value_counts().to_dict()
+    summary_parts = [f"{len(details_df)} cells"]
+    for t in ["Input", "Calculation", "Lookup", "Label"]:
+        if type_counts.get(t, 0) > 0:
+            summary_parts.append(f"{type_counts[t]} {t}")
+    deps_of_sheet = parser.get_sheet_dependencies().get(sheet_name, [])
+    if deps_of_sheet:
+        summary_parts.append(f"References: {', '.join(deps_of_sheet)}")
+    st.caption(" · ".join(summary_parts))
+
+    fc1, fc2, fc3 = st.columns([2, 1, 1])
+    with fc1:
+        search = st.text_input("Search", placeholder="Search...", key=f"search_{sheet_name}_{key_suffix}")
+    with fc2:
+        types = ["All"] + sorted(details_df["Type"].unique().tolist())
+        type_f = st.selectbox("Type", types, key=f"type_{sheet_name}_{key_suffix}")
+    with fc3:
+        formulas_f = st.checkbox("Formulas only", key=f"formulas_{sheet_name}_{key_suffix}")
+
+    filtered = details_df.copy()
+    if search:
+        sl = search.lower()
+        mask = (
+            filtered["Cell"].str.lower().str.contains(sl, na=False) |
+            filtered["Row Label"].str.lower().str.contains(sl, na=False) |
+            filtered["Readable Formula"].str.lower().str.contains(sl, na=False)
+        )
+        filtered = filtered[mask]
+    if type_f != "All":
+        filtered = filtered[filtered["Type"] == type_f]
+    if formulas_f:
+        filtered = filtered[filtered["Readable Formula"].str.len() > 0]
+
+    st.caption(f"Showing {len(filtered)} of {len(details_df)} cells")
+    st.dataframe(filtered, use_container_width=True, hide_index=True)
+
+
+def _generate_cell_description(cell_data: dict, precedents: list) -> str:
+    """Thin wrapper around the shared utility for backward compatibility."""
+    return generate_cell_description(cell_data, precedents)
+
+
+# =============================================================================
+# PAGE CONFIG
+# =============================================================================
+st.set_page_config(page_title="Excel Model Analyzer", layout="wide", page_icon="📊")
+
+# Page-level styling
+st.markdown("""
+<style>
+    .stApp { background-color: #f8f9fa; }
+    section[data-testid="stSidebar"] { background-color: #fff; }
+    h1 { color: #1a1a2e !important; }
+    h2, h3 { color: #1a1a2e !important; }
+    .section-label {
+        font-size: 11px; text-transform: uppercase; letter-spacing: 1.5px;
+        color: #4a6cf7; font-weight: 600; margin-bottom: 4px;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+float_init()
+
+if "chat_history" not in st.session_state:
+    st.session_state.chat_history = []
+if "llm_cache" not in st.session_state:
+    st.session_state.llm_cache = {}
+if "cached_file_key" not in st.session_state:
+    st.session_state.cached_file_key = None
+if "chat_open" not in st.session_state:
+    st.session_state.chat_open = False
+
+st.title("📊 Excel Model Analyzer")
+st.caption("Upload an Excel file. Understand what it does in 30 seconds.")
+
+# =============================================================================
+# 1) UPLOAD
+# =============================================================================
+st.header("1) Upload Excel File(s)")
+uploaded_files = st.file_uploader(
+    "Upload Excel file(s)",
+    type=["xlsx", "xlsm", "xls"],
+    accept_multiple_files=True,
+    help="Supported formats: .xlsx, .xlsm (Excel with macros), .xls (legacy Excel). Upload up to 10 files."
+)
+
+if uploaded_files:
+    if len(uploaded_files) > 10:
+        st.warning("Maximum 10 files allowed. Only the first 10 will be analyzed.")
+        uploaded_files = uploaded_files[:10]
+
+    if len(uploaded_files) > 1:
+        file_names = [f.name for f in uploaded_files]
+        selected_file_name = st.selectbox("Select file to analyze", file_names)
+        uploaded_file = next(f for f in uploaded_files if f.name == selected_file_name)
+        st.info(f"Analyzing {len(uploaded_files)} file(s). Currently viewing: **{selected_file_name}**")
+    else:
+        uploaded_file = uploaded_files[0]
+
+if uploaded_files and uploaded_file is not None:
+    file_key = uploaded_file.name + "_" + str(uploaded_file.size)
+
+    try:
+        parser = _parse_workbook(uploaded_file, file_key)
     except Exception as exc:
         st.error(f"Failed to parse workbook: {exc}")
         st.stop()
 
-    st.header("2) Sheet Dependency Diagram")
-    dependencies = parser.get_sheet_dependencies()
+    st.success(f"Successfully parsed: {uploaded_file.name}")
 
-    graph_lines = ["digraph G {"]
-    for sheet in dependencies.keys():
-        graph_lines.append(f'  "{sheet}" [label="{sheet}"];')
-    for dependent_sheet, source_sheets in dependencies.items():
-        for source_sheet in source_sheets:
-            graph_lines.append(f'  "{source_sheet}" -> "{dependent_sheet}";')
-    graph_lines.append("}")
+    if st.session_state.cached_file_key != file_key:
+        st.session_state.llm_cache = {}
+        st.session_state.chat_history = []
+        st.session_state.cached_file_key = file_key
 
-    st.graphviz_chart("\n".join(graph_lines))
-
-    st.header("3) Sheet Details")
-    selected_sheet = st.selectbox("Select a sheet", list(dependencies.keys()))
-    details = parser.get_sheet_details(selected_sheet)
-
-    if details:
-        details_df = pd.DataFrame(
-            details,
-            columns=[
-                "Cell",
-                "Row Label",
-                "Type",
-                "Original Formula",
-                "Readable Formula",
-            ],
+    # =========================================================================
+    # SIDEBAR: LLM Model selector
+    # =========================================================================
+    with st.sidebar:
+        st.header("LLM Model")
+        st.session_state.selected_model = st.selectbox(
+            "Select OpenAI model",
+            _AVAILABLE_MODELS,
+            index=_AVAILABLE_MODELS.index(st.session_state.selected_model),
+            key="model_selector",
+            help="gpt-4.1-mini is the default (fast & cheap). GPT-5 family is the latest generation. Higher models = better quality but slower & costlier.",
         )
-        st.dataframe(details_df, use_container_width=True)
+        st.markdown("---")
+
+    prev_model = st.session_state.get("_cached_model")
+    if prev_model and prev_model != st.session_state.selected_model:
+        st.session_state.llm_cache = {}
+        st.session_state.chat_history = []
+        st.toast(f"Switched to **{st.session_state.selected_model}** — regenerating answers...")
+    st.session_state._cached_model = st.session_state.selected_model
+
+    _cache = st.session_state.llm_cache
+
+    # =========================================================================
+    # 2) What This Model Does (LLM Summary)
+    # =========================================================================
+    st.markdown("---")
+    st.markdown('<div class="section-label">Section 1</div>', unsafe_allow_html=True)
+    st.header("What This Model Does")
+
+    if "model_summary" not in _cache:
+        with st.spinner("Generating model summary..."):
+            _cache["model_summary"] = generate_model_summary(parser)
+    model_summary = _cache["model_summary"]
+
+    st.markdown(
+        f'<div style="background: #fff; border-radius: 12px; padding: 24px 28px; '
+        f'border-left: 4px solid #4a6cf7; box-shadow: 0 1px 3px rgba(0,0,0,0.06); '
+        f'line-height: 1.7; font-size: 15px; color: #333;">'
+        f'{model_summary}</div>',
+        unsafe_allow_html=True,
+    )
+
+    # =========================================================================
+    # 3) How This Model Works (Per-Group Narrative Cards + Flow Sidebar)
+    # =========================================================================
+    st.markdown('<div class="section-label">Section 2</div>', unsafe_allow_html=True)
+    st.header("How This Model Works")
+    st.caption("Click any group to see the cells inside each sheet.")
+
+    if "sheet_groups" not in _cache:
+        with st.spinner("Analyzing model structure..."):
+            _cache["sheet_groups"] = generate_sheet_groups(parser)
+            sg = _cache["sheet_groups"]
+            if sg and "groups" in sg:
+                _cache["group_narratives"] = generate_group_narratives(parser, sg)
+                _cache["sheet_summaries"] = generate_sheet_summaries(parser)
+            else:
+                _cache["group_narratives"] = {}
+                _cache["sheet_summaries"] = {}
+
+    sheet_groups = _cache["sheet_groups"]
+    group_narratives = _cache["group_narratives"]
+    sheet_summaries = _cache["sheet_summaries"]
+
+    # Determine group ordering and classification badges
+    classification = parser.classify_sheets_by_role()
+    input_set = set(classification["input"])
+    output_set = set(classification["output"])
+
+    def _get_group_badge(sheets: list[str]) -> tuple[str, str, str, str]:
+        """Return (label, bg_color, text_color, border_color) for a group badge."""
+        if all(s in input_set for s in sheets):
+            return "INPUTS", "#e8f5e9", "#2e7d32", "#43a047"
+        if all(s in output_set for s in sheets):
+            return "OUTPUTS", "#fff3e0", "#e65100", "#fb8c00"
+        return "CALCULATIONS", "#e3f2fd", "#1565c0", "#4a6cf7"
+
+    if sheet_groups and "groups" in sheet_groups and "flow" in sheet_groups:
+        group_lookup = {g["name"]: g["sheets"] for g in sheet_groups["groups"]}
+
+        ordered_groups: list[str] = []
+        for src, tgt in sheet_groups["flow"]:
+            if src not in ordered_groups:
+                ordered_groups.append(src)
+            if tgt not in ordered_groups:
+                ordered_groups.append(tgt)
+        for g in sheet_groups["groups"]:
+            if g["name"] not in ordered_groups:
+                ordered_groups.append(g["name"])
     else:
-        st.info("No non-empty cells found in this sheet.")
+        # Fallback grouping
+        ordered_groups = []
+        group_lookup = {}
+        group_narratives = {}
+        for role, label in [("input", "Inputs & Assumptions"), ("calculation", "Calculations"), ("output", "Outputs & Results")]:
+            sheets = classification[role]
+            if sheets:
+                ordered_groups.append(label)
+                group_lookup[label] = sheets
+
+    # =========================================================================
+    # SIDEBAR: Model Flow + Cell Explorer (second sidebar block)
+    # =========================================================================
+    with st.sidebar:
+        st.header("Model Flow")
+        for i, group_name in enumerate(ordered_groups):
+            sheets = group_lookup.get(group_name, [])
+            _, _, _, bcolor = _get_group_badge(sheets)
+            st.markdown(
+                f'<div style="background: #fff; border-radius: 10px; padding: 12px 14px; '
+                f'margin-bottom: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); '
+                f'border-left: 4px solid {bcolor};">'
+                f'<div style="font-size: 12px; font-weight: 600; color: #1a1a2e;">{group_name}</div>'
+                f'<div style="font-size: 11px; color: #888; margin-top: 2px;">{", ".join(sheets)}</div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+            if i < len(ordered_groups) - 1:
+                st.markdown(
+                    '<div style="text-align: center; color: #4a6cf7; font-size: 14px; '
+                    'padding: 4px 0;">▼</div>',
+                    unsafe_allow_html=True,
+                )
+
+        st.markdown("---")
+
+        st.header("Cell Explorer")
+        st.caption("Explore cell dependencies and details")
+
+        explorer_sheet = st.selectbox(
+            "Sheet",
+            parser.sheet_names,
+            key="explorer_sheet"
+        )
+
+        sheet_cells = parser.cells_by_sheet.get(explorer_sheet, [])
+        cell_addresses = [c["address"] for c in sheet_cells]
+
+        if cell_addresses:
+            explorer_cell = st.selectbox(
+                "Cell",
+                cell_addresses,
+                key="explorer_cell"
+            )
+
+            cell_data = None
+            for c in sheet_cells:
+                if c["address"] == explorer_cell:
+                    cell_data = c
+                    break
+
+            if cell_data:
+                st.divider()
+
+                st.subheader(f"{explorer_sheet}!{explorer_cell}")
+
+                col1, col2 = st.columns(2)
+                col1.write(f"**Type:** {cell_data['classification']}")
+                if cell_data.get('pattern'):
+                    col2.write(f"**Pattern:** {cell_data['pattern']}")
+
+                if cell_data.get('value'):
+                    st.write(f"**Value:** `{cell_data['value']}`")
+
+                if cell_data.get('row_label'):
+                    st.write(f"**Row Label:** {cell_data['row_label']}")
+
+                if cell_data.get('formula'):
+                    st.write("**Formula:**")
+                    st.code(cell_data['formula'], language=None)
+
+                if cell_data.get('has_dropdown'):
+                    st.info(f"Dropdown - Source: {cell_data.get('dropdown_source', 'Unknown')}")
+
+                st.divider()
+
+                precedents = parser.get_cell_precedents(explorer_sheet, explorer_cell)
+                if precedents:
+                    st.write(f"**Depends on ({len(precedents)}):**")
+                    for p in precedents[:10]:
+                        st.write(f"  - {p['sheet']}!{p['address']}")
+                    if len(precedents) > 10:
+                        st.caption(f"  ... and {len(precedents) - 10} more")
+
+                dependents = parser.get_cell_dependents(explorer_sheet, explorer_cell)
+                if dependents:
+                    st.write(f"**Used by ({len(dependents)}):**")
+                    for d in dependents[:10]:
+                        st.write(f"  - {d['sheet']}!{d['address']}")
+                    if len(dependents) > 10:
+                        st.caption(f"  ... and {len(dependents) - 10} more")
+
+                st.divider()
+                description = _generate_cell_description(cell_data, precedents)
+                st.write("**Plain English:**")
+                st.info(description)
+        else:
+            st.info("No cells in this sheet")
+
+    # Narrative cards (full width)
+    for i, group_name in enumerate(ordered_groups):
+        sheets = group_lookup.get(group_name, [])
+        badge_label, badge_bg, badge_fg, border_color = _get_group_badge(sheets)
+        narrative = group_narratives.get(group_name, "")
+
+        st.markdown(
+            f'<div style="background: #fff; border-radius: 12px; padding: 20px 24px; '
+            f'margin-bottom: 16px; box-shadow: 0 2px 6px rgba(0,0,0,0.06); '
+            f'border-left: 4px solid {border_color};">'
+            f'<h4 style="margin: 0 0 8px 0; display: flex; align-items: center; gap: 8px;">'
+            f'<span style="background: {badge_bg}; color: {badge_fg}; font-size: 11px; '
+            f'padding: 2px 10px; border-radius: 12px; font-weight: 600;">{badge_label}</span>'
+            f'{group_name}</h4>'
+            f'<p style="font-size: 14px; color: #555; line-height: 1.6; margin: 0 0 8px 0;">'
+            f'{narrative}</p>'
+            f'<span style="font-size: 13px; color: #888;">Sheets: {", ".join(sheets)}</span>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+        for sheet in sheets:
+            summary = sheet_summaries.get(sheet, "")
+            with st.expander(f"  {sheet}", expanded=False):
+                _render_sheet_cell_table(
+                    parser, sheet,
+                    key_suffix=f"card_{i}",
+                    sheet_summary=summary,
+                )
+
+    # =========================================================================
+    # 4) Key Findings
+    # =========================================================================
+    st.markdown('<div class="section-label">Section 3</div>', unsafe_allow_html=True)
+    st.header("Key Findings")
+
+    findings = parser.get_key_findings()
+    for finding in findings:
+        if finding.startswith("⚠️"):
+            st.warning(finding)
+        else:
+            st.markdown(f"- {finding}")
+
+    # =========================================================================
+    # Generate Documentation button
+    # =========================================================================
+    st.markdown("---")
+    st.markdown('<div class="section-label">Export</div>', unsafe_allow_html=True)
+
+    if st.button("📄 Generate Word Documentation", use_container_width=True):
+        with st.spinner("Building documentation... This may take a moment."):
+            docx_buf = build_documentation(
+                parser=parser,
+                model_summary=model_summary,
+                sheet_groups=sheet_groups,
+                group_narratives=group_narratives,
+                sheet_summaries=sheet_summaries,
+                filename=uploaded_file.name,
+            )
+        base_name = uploaded_file.name.rsplit(".", 1)[0]
+        st.download_button(
+            label="⬇️ Download Documentation (.docx)",
+            data=docx_buf,
+            file_name=f"{base_name}_documentation.docx",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+
+    st.markdown("---")
+
+    # =========================================================================
+    # TECHNICAL DETAILS -- everything below is collapsed by default
+    # =========================================================================
+    with st.expander("🔧 Technical Details", expanded=False):
+
+        is_xlsm = uploaded_file.name.lower().endswith('.xlsm')
+        tab_labels = ["Summary", "Health", "Dependencies", "Sheet Details", "Export"]
+        if is_xlsm:
+            tab_labels.append("VBA Macros")
+        tech_tabs = st.tabs(tab_labels)
+
+        # -- Tab 0: Summary --
+        with tech_tabs[0]:
+            st.subheader("Workbook Summary")
+            metadata = parser.get_workbook_metadata()
+
+            if metadata["external_links"]:
+                st.warning(
+                    f"**External Dependencies:** References "
+                    f"{len(metadata['external_links'])} external file(s): "
+                    f"{', '.join(metadata['external_links'])}"
+                )
+            if metadata["hidden_sheets"]:
+                st.warning(
+                    f"**Hidden Sheets:** {len(metadata['hidden_sheets'])} hidden: "
+                    f"{', '.join(metadata['hidden_sheets'])}"
+                )
+
+            tc1, tc2, tc3, tc4 = st.columns(4)
+            tc1.metric("Sheets", metadata["sheet_count"])
+            tc2.metric("Total Cells", metadata["total_cells"])
+            tc3.metric("Formulas", metadata["total_formulas"])
+            tc4.metric("Cross-Sheet Refs", metadata["cross_sheet_references"])
+
+            sheets_df = pd.DataFrame(metadata["sheets"])
+            sheets_df.columns = ["Sheet Name", "Rows", "Columns", "Cells", "Formulas", "Hidden"]
+            st.dataframe(sheets_df, use_container_width=True, hide_index=True)
+
+            if metadata["named_ranges"]:
+                st.write(f"**Named Ranges ({len(metadata['named_ranges'])})**")
+                named_df = pd.DataFrame(metadata["named_ranges"])
+                named_df = named_df[["name", "sheet", "address"]]
+                named_df.columns = ["Name", "Sheet", "Address"]
+                st.dataframe(named_df, use_container_width=True, hide_index=True)
+
+            st.divider()
+
+            st.subheader("Business Pattern Summary")
+
+            all_patterns: dict[str, int] = {}
+            for sheet_cells_list in parser.cells_by_sheet.values():
+                for cell in sheet_cells_list:
+                    pattern = cell.get("pattern", "")
+                    if pattern:
+                        all_patterns[pattern] = all_patterns.get(pattern, 0) + 1
+
+            if all_patterns:
+                pattern_cols = st.columns(min(len(all_patterns), 4))
+                for idx, (pat, cnt) in enumerate(sorted(all_patterns.items(), key=lambda x: -x[1])):
+                    pattern_cols[idx % 4].metric(pat, cnt)
+                st.caption(
+                    "**Business Rules** = IF/CHOOSE | **Aggregations** = SUM/AVERAGE | "
+                    "**Lookups** = table references | **Dropdowns** = user selection"
+                )
+            else:
+                st.info("No specific business patterns detected.")
+
+        # -- Tab 1: Health --
+        with tech_tabs[1]:
+            st.subheader("Model Health Score")
+            health = parser.calculate_model_health()
+
+            hc1, hc2, hc3 = st.columns([1, 2, 1])
+            hc1.metric("Health Score", f"{health['score']}/100")
+            hc2.metric("Grade", health['grade'])
+            hc3.metric("Formula Depth", health['max_depth'])
+
+            for issue in health.get('issues', []):
+                st.error(f"❌ {issue}")
+            for warning in health.get('warnings', []):
+                st.warning(f"⚠️ {warning}")
+            if not health['issues'] and not health['warnings']:
+                st.success("✅ No significant issues detected!")
+
+            circular_refs = parser.detect_circular_references()
+            dead_cells = parser.detect_dead_cells()
+            dc1, dc2 = st.columns(2)
+            with dc1:
+                st.write("**Circular References:**")
+                if circular_refs:
+                    for ci, cycle in enumerate(circular_refs[:5], 1):
+                        st.write(f"{ci}. {' → '.join(f'{c[0]}!{c[1]}' for c in cycle)}")
+                else:
+                    st.write("None ✓")
+            with dc2:
+                st.write("**Dead Cells:**")
+                if dead_cells:
+                    for dc in dead_cells[:5]:
+                        lbl = f" ({dc['row_label']})" if dc['row_label'] else ""
+                        st.write(f"- {dc['sheet']}!{dc['address']}{lbl}")
+                else:
+                    st.write("None ✓")
+
+        # -- Tab 2: Dependencies --
+        with tech_tabs[2]:
+            st.subheader("Interactive Dependency Diagram")
+            _render_dependency_diagram(parser)
+
+        # -- Tab 3: Sheet Details --
+        with tech_tabs[3]:
+            st.subheader("Sheet Details")
+            selected_sheet = st.selectbox("Select a sheet", parser.sheet_names, key="tech_sheet")
+            _render_sheet_cell_table(parser, selected_sheet, key_suffix="tech")
+
+        # -- Tab 4: Export --
+        with tech_tabs[4]:
+            st.subheader("Export Report")
+            markdown_report = parser.export_to_markdown()
+            st.download_button(
+                label="📥 Download Markdown Report",
+                data=markdown_report,
+                file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_analysis.md",
+                mime="text/markdown",
+            )
+
+        # -- Tab 5: VBA Macros (only for .xlsm) --
+        if is_xlsm:
+            with tech_tabs[5]:
+                st.subheader("VBA Macro Analysis")
+                uploaded_file.seek(0)
+                with st.spinner("Analyzing VBA macros..."):
+                    vba = VbaParser(uploaded_file)
+                vba_summary = vba.get_summary()
+
+                if vba_summary["error"]:
+                    st.error(f"Error: {vba_summary['error']}")
+                elif not vba_summary["has_vba"]:
+                    st.info("No VBA macros found.")
+                else:
+                    vc1, vc2, vc3 = st.columns(3)
+                    vc1.metric("Modules", vba_summary["module_count"])
+                    vc2.metric("Procedures", vba_summary["procedure_count"])
+                    vc3.metric("Cell Refs", len(vba_summary["cell_references"]))
+                    st.warning("VBA macros can modify cells dynamically.")
+                    for proc in vba_summary["procedures"]:
+                        st.write(f"**{proc['type']} {proc['name']}** ({proc['module']}): {proc['description']}")
+
+    # =========================================================================
+    # FLOATING CHAT ASSISTANT
+    # =========================================================================
+    _CHAT_SYSTEM_PROMPT = (
+        "You are the Model Assistant for an Excel workbook analyzer. "
+        "You have access to the full parsed structure of the uploaded workbook. "
+        "Answer questions using ONLY the data provided below. "
+        "Always cite specific sheet names, cell addresses, and row labels from the model. "
+        "If the data does not contain enough information to answer, say so clearly -- never guess.\n\n"
+    )
+
+    if not st.session_state.chat_open:
+        btn_container = st.container()
+        with btn_container:
+            if st.button("💬", key="chat_open_btn", type="primary"):
+                st.session_state.chat_open = True
+                st.rerun()
+        btn_container.float(
+            "position: fixed; bottom: 2rem; right: 2rem; width: 4rem; "
+            "z-index: 999; background: transparent;"
+        )
+    else:
+        # Check close FIRST via a callback so we skip all panel rendering
+        if st.session_state.get("_chat_close_pending"):
+            st.session_state._chat_close_pending = False
+            st.session_state.chat_open = False
+            st.rerun()
+
+        def _close_chat():
+            st.session_state._chat_close_pending = True
+
+        chat_panel = st.container()
+        with chat_panel:
+            header_cols = st.columns([6, 1])
+            with header_cols[0]:
+                st.markdown(
+                    '<p style="font-size: 15px; font-weight: 700; color: #4a6cf7; '
+                    'margin: 0;">Model Assistant</p>',
+                    unsafe_allow_html=True,
+                )
+            with header_cols[1]:
+                st.button("✕", key="chat_close_btn", on_click=_close_chat)
+
+            msg_area = st.container(height=300)
+            with msg_area:
+                if not st.session_state.chat_history:
+                    with st.chat_message("assistant"):
+                        st.write(
+                            "Hi! I know everything about this workbook. "
+                            "Ask me about any sheet, formula, or business logic."
+                        )
+                for msg in st.session_state.chat_history:
+                    with st.chat_message(msg["role"]):
+                        st.write(msg["content"])
+
+            with st.form("chat_form", clear_on_submit=True):
+                fc1, fc2 = st.columns([5, 1])
+                with fc1:
+                    user_input = st.text_input(
+                        "Message",
+                        placeholder="Ask about the model...",
+                        label_visibility="collapsed",
+                        key="chat_msg_input",
+                    )
+                with fc2:
+                    submitted = st.form_submit_button("➤")
+
+            if submitted and user_input:
+                st.session_state.chat_history.append(
+                    {"role": "user", "content": user_input}
+                )
+
+                if "chat_context" not in _cache:
+                    _cache["chat_context"] = parser.build_chat_context()
+                base_context = _cache["chat_context"]
+
+                mentioned = _resolve_mentioned_sheets(user_input, parser)
+                detail_blocks = ""
+                for sn in mentioned[:3]:
+                    detail_key = f"sheet_detail_{sn}"
+                    if detail_key not in _cache:
+                        _cache[detail_key] = parser.get_sheet_detail_context(sn)
+                    detail_blocks += "\n" + _cache[detail_key]
+
+                system_content = _CHAT_SYSTEM_PROMPT + base_context
+                if detail_blocks:
+                    system_content += (
+                        "\n\n=== DETAILED CELL DATA FOR REFERENCED SHEETS ==="
+                        + detail_blocks
+                    )
+
+                messages: list[dict[str, str]] = [
+                    {"role": "system", "content": system_content}
+                ]
+                history_window = st.session_state.chat_history[-8:]
+                for h in history_window:
+                    messages.append({"role": h["role"], "content": h["content"]})
+
+                with msg_area:
+                    with st.chat_message("user"):
+                        st.write(user_input)
+                    with st.chat_message("assistant"):
+                        answer = st.write_stream(
+                            _stream_llm_chat(messages, max_tokens=1200)
+                        )
+
+                st.session_state.chat_history.append(
+                    {"role": "assistant", "content": answer}
+                )
+                st.rerun()
+
+        chat_panel.float(
+            "position: fixed; bottom: 2rem; right: 2rem; width: 28rem; "
+            "background-color: white; border-radius: 16px; padding: 1.2rem; "
+            "box-shadow: 0 8px 32px rgba(0,0,0,0.15); "
+            "border: 1px solid #e0e0e0; z-index: 998;"
+        )
+

@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Excel Model Analyzer — UI Mockup</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8f9fa; color: #1a1a2e; }
+
+  /* Header */
+  .header { background: #fff; border-bottom: 1px solid #e0e0e0; padding: 20px 40px; }
+  .header h1 { font-size: 28px; font-weight: 700; color: #1a1a2e; }
+  .header p { font-size: 14px; color: #666; margin-top: 4px; }
+
+  /* Upload Area */
+  .upload-section { max-width: 900px; margin: 30px auto; padding: 0 40px; }
+  .upload-box { border: 2px dashed #c0c0c0; border-radius: 12px; padding: 40px; text-align: center; background: #fff; cursor: pointer; transition: border-color 0.2s; }
+  .upload-box:hover { border-color: #4a6cf7; }
+  .upload-box .icon { font-size: 40px; color: #4a6cf7; margin-bottom: 10px; }
+  .upload-box p { color: #888; font-size: 14px; }
+  .upload-box .formats { font-size: 12px; color: #aaa; margin-top: 6px; }
+  .file-badge { display: inline-flex; align-items: center; gap: 8px; background: #e8f5e9; color: #2e7d32; padding: 8px 16px; border-radius: 8px; font-size: 14px; margin-top: 16px; }
+
+  /* Main Content */
+  .main { max-width: 900px; margin: 0 auto; padding: 0 40px 60px; }
+
+  /* Section Headers */
+  .section { margin-top: 40px; }
+  .section-label { font-size: 11px; text-transform: uppercase; letter-spacing: 1.5px; color: #4a6cf7; font-weight: 600; margin-bottom: 8px; }
+  .section h2 { font-size: 22px; font-weight: 600; margin-bottom: 16px; }
+
+  /* Summary Card */
+  .summary-card { background: #fff; border-radius: 12px; padding: 24px 28px; border-left: 4px solid #4a6cf7; box-shadow: 0 1px 3px rgba(0,0,0,0.06); line-height: 1.7; font-size: 15px; color: #333; }
+
+  /* Flow Section */
+  .flow-container { display: flex; gap: 24px; margin-top: 20px; }
+  .narrative { flex: 1; }
+  .narrative-block { background: #fff; border-radius: 10px; padding: 20px 24px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.06); cursor: pointer; transition: box-shadow 0.2s; }
+  .narrative-block:hover { box-shadow: 0 2px 8px rgba(74,108,247,0.15); }
+  .narrative-block h3 { font-size: 16px; font-weight: 600; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+  .narrative-block h3 .badge { font-size: 11px; padding: 2px 8px; border-radius: 4px; font-weight: 500; }
+  .badge-input { background: #e8f5e9; color: #2e7d32; }
+  .badge-calc { background: #e3f2fd; color: #1565c0; }
+  .badge-output { background: #fff3e0; color: #e65100; }
+  .narrative-block p { font-size: 14px; color: #555; line-height: 1.6; }
+  .narrative-block .sheets-list { font-size: 13px; color: #888; margin-top: 8px; }
+  .click-hint { font-size: 12px; color: #4a6cf7; margin-top: 8px; display: flex; align-items: center; gap: 4px; }
+
+  /* Expanded drill-down */
+  .drilldown { background: #f5f7ff; border-radius: 8px; padding: 16px 20px; margin-top: 12px; border: 1px solid #e0e7ff; }
+  .drilldown table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .drilldown th { text-align: left; padding: 8px 10px; border-bottom: 2px solid #d0d7f7; color: #4a6cf7; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .drilldown td { padding: 8px 10px; border-bottom: 1px solid #eee; color: #444; }
+  .drilldown .type-tag { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 500; }
+  .type-input { background: #e8f5e9; color: #2e7d32; }
+  .type-calc { background: #e3f2fd; color: #1565c0; }
+  .type-lookup { background: #fce4ec; color: #c62828; }
+
+  /* Flow sidebar */
+  .flow-sidebar { width: 220px; flex-shrink: 0; }
+  .flow-sidebar-inner { position: sticky; top: 20px; }
+  .flow-title { font-size: 14px; font-weight: 600; color: #666; margin-bottom: 12px; text-transform: uppercase; letter-spacing: 1px; }
+  .flow-group { background: #fff; border-radius: 10px; padding: 14px 16px; margin-bottom: 4px; box-shadow: 0 1px 3px rgba(0,0,0,0.06); }
+  .flow-group .group-name { font-size: 13px; font-weight: 600; color: #1a1a2e; }
+  .flow-group .group-sheets { font-size: 12px; color: #888; margin-top: 4px; }
+  .flow-arrow { text-align: center; color: #4a6cf7; font-size: 18px; padding: 2px 0; }
+
+  /* Export */
+  .export-section { margin-top: 40px; text-align: center; }
+  .export-btn { display: inline-flex; align-items: center; gap: 8px; background: #4a6cf7; color: #fff; border: none; padding: 12px 28px; border-radius: 8px; font-size: 15px; font-weight: 500; cursor: pointer; transition: background 0.2s; }
+  .export-btn:hover { background: #3a5ce5; }
+
+  /* Technical Details Collapsed */
+  .tech-details { margin-top: 30px; }
+  .tech-toggle { background: #fff; border: 1px solid #e0e0e0; border-radius: 8px; padding: 14px 20px; font-size: 14px; color: #888; cursor: pointer; width: 100%; text-align: left; display: flex; justify-content: space-between; align-items: center; }
+  .tech-toggle:hover { background: #fafafa; }
+
+  /* Annotations */
+  .annotation { position: relative; }
+  .annotation-tag { position: absolute; background: #ff6b6b; color: #fff; font-size: 11px; font-weight: 700; padding: 3px 10px; border-radius: 4px; white-space: nowrap; z-index: 10; }
+  .annotation-tag::after { content: ''; position: absolute; border: 5px solid transparent; }
+  .tag-right { right: -220px; top: 50%; transform: translateY(-50%); }
+  .tag-right::after { left: -10px; top: 50%; transform: translateY(-50%); border-right-color: #ff6b6b; }
+  .tag-left { left: -200px; top: 50%; transform: translateY(-50%); }
+  .tag-left::after { right: -10px; top: 50%; transform: translateY(-50%); border-left-color: #ff6b6b; }
+  .tag-top { left: 50%; top: -30px; transform: translateX(-50%); }
+  .tag-top::after { bottom: -10px; left: 50%; transform: translateX(-50%); border-top-color: #ff6b6b; }
+
+  /* Mockup label */
+  .mockup-banner { background: #ff6b6b; color: #fff; text-align: center; padding: 10px; font-size: 13px; font-weight: 600; letter-spacing: 1px; }
+</style>
+</head>
+<body>
+
+<div class="mockup-banner">UI MOCKUP — EXCEL MODEL ANALYZER — DESIGN REFERENCE FOR CURSOR AI</div>
+
+<!-- HEADER -->
+<div class="header">
+  <h1>Excel Model Analyzer</h1>
+  <p>Upload an Excel file. Understand what it does in 30 seconds.</p>
+</div>
+
+<!-- UPLOAD -->
+<div class="upload-section">
+  <div class="upload-box">
+    <div class="icon">&#128196;</div>
+    <p><strong>Drop your Excel file here</strong> or click to browse</p>
+    <div class="formats">.xlsx &nbsp;·&nbsp; .xlsm &nbsp;·&nbsp; .xls &nbsp;·&nbsp; up to 200MB</div>
+  </div>
+  <div style="text-align:center;">
+    <div class="file-badge">&#10003; &nbsp; Financial Projections Model v6.8.4.xlsx &nbsp;(192.9 KB)</div>
+  </div>
+</div>
+
+<!-- MAIN CONTENT -->
+<div class="main">
+
+  <!-- SECTION 1: WHAT THIS MODEL DOES -->
+  <div class="section">
+    <div class="section-label">Section 1</div>
+    <h2>What This Model Does</h2>
+    <div class="summary-card">
+      This Excel model is designed to analyze and project the financial performance of a business, using comparable company data as a benchmark. It gathers detailed revenue, cost, expense, and funding information to calculate key financial statements such as income, balance sheet, and cash flow over time. The model also assesses important metrics like breakeven points and valuation scenarios to support decision-making around investment and growth.
+    </div>
+  </div>
+
+  <!-- SECTION 2: HOW THIS MODEL WORKS -->
+  <div class="section">
+    <div class="section-label">Section 2</div>
+    <h2>How This Model Works</h2>
+    <p style="font-size:14px; color:#888; margin-bottom:20px;">Click any group to see the cells inside each sheet.</p>
+
+    <div class="flow-container">
+
+      <!-- LEFT: Narrative blocks -->
+      <div class="narrative">
+
+        <!-- Group 1: Inputs -->
+        <div class="narrative-block">
+          <h3><span class="badge badge-input">INPUTS</span> Inputs &amp; Assumptions</h3>
+          <p>The model starts with <strong>WELCOME</strong> and <strong>INSTRUCTIONS</strong> sheets that provide context and guidance. These are standalone — they don't depend on any other sheets. This is where the user begins.</p>
+          <div class="sheets-list">Sheets: WELCOME, INSTRUCTIONS</div>
+          <div class="click-hint">&#9654; Click to explore cells</div>
+        </div>
+
+        <!-- Group 2: Revenue -->
+        <div class="narrative-block">
+          <h3><span class="badge badge-calc">CALCULATIONS</span> Market &amp; Revenue Analysis</h3>
+          <p><strong>COMPS</strong> gathers key ratio benchmarks from comparable companies. <strong>REVENUE</strong> uses those benchmarks to project top-line revenues over five years, breaking down by product units and pricing. <strong>PERSONNEL</strong> estimates staffing costs tied to the revenue outlook.</p>
+          <div class="sheets-list">Sheets: COMPS, REVENUE, PERSONNEL</div>
+          <div class="click-hint">&#9654; Click to explore cells</div>
+        </div>
+
+        <!-- Group 3: Expenses — EXPANDED (showing drill-down) -->
+        <div class="narrative-block" style="box-shadow: 0 2px 8px rgba(74,108,247,0.2); border-left: 3px solid #4a6cf7;">
+          <h3><span class="badge badge-calc">CALCULATIONS</span> Cost &amp; Operating Expenses</h3>
+          <p><strong>COST OF REV</strong> calculates direct costs based on revenue and personnel. <strong>OPER EXP</strong> projects operating expenses. <strong>TAXES</strong> calculates tax liabilities from income. <strong>PROP &amp; EQUIP</strong> models capital expenditures. <strong>WORKCAP</strong> forecasts working capital needs.</p>
+          <div class="sheets-list">Sheets: COST OF REV, OPER EXP, EXTRA, TAXES, PROP &amp; EQUIP, WORKCAP</div>
+
+          <!-- DRILL DOWN — This is what appears when you click -->
+          <div class="drilldown">
+            <p style="font-size:13px; color:#4a6cf7; font-weight:600; margin-bottom:10px;">COST OF REV — Cell Details</p>
+            <table>
+              <tr>
+                <th>Cell</th>
+                <th>Row Label</th>
+                <th>Type</th>
+                <th>Readable Formula</th>
+              </tr>
+              <tr>
+                <td>B8</td>
+                <td>Materials Cost</td>
+                <td><span class="type-tag type-calc">Calculation</span></td>
+                <td>= [Revenue Total] × [Materials % from COMPS]</td>
+              </tr>
+              <tr>
+                <td>B9</td>
+                <td>Subcontracting</td>
+                <td><span class="type-tag type-input">Input</span></td>
+                <td><em>(user enters value)</em></td>
+              </tr>
+              <tr>
+                <td>B10</td>
+                <td>Direct Labor</td>
+                <td><span class="type-tag type-lookup">Lookup</span></td>
+                <td>= Look up [Headcount] from PERSONNEL sheet</td>
+              </tr>
+              <tr>
+                <td>B12</td>
+                <td>Total COGS</td>
+                <td><span class="type-tag type-calc">Calculation</span></td>
+                <td>= [Materials Cost] + [Subcontracting] + [Direct Labor]</td>
+              </tr>
+              <tr>
+                <td>B14</td>
+                <td>Gross Margin</td>
+                <td><span class="type-tag type-calc">Calculation</span></td>
+                <td>= [Revenue Total] − [Total COGS]</td>
+              </tr>
+            </table>
+            <p style="font-size:12px; color:#888; margin-top:10px;">5 cells &nbsp;·&nbsp; 1 Input &nbsp;·&nbsp; 3 Calculations &nbsp;·&nbsp; 1 Lookup &nbsp;·&nbsp; References: REVENUE, COMPS, PERSONNEL</p>
+          </div>
+        </div>
+
+        <!-- Group 4: Financial Statements -->
+        <div class="narrative-block">
+          <h3><span class="badge badge-calc">CALCULATIONS</span> Financial Statements &amp; Funding</h3>
+          <p><strong>INCOME</strong> consolidates the income statement. <strong>BALANCE</strong> compiles the balance sheet. <strong>CASHFLOW</strong> aggregates cash inflows and outflows. <strong>FUNDING</strong> models financing activities and equity rounds.</p>
+          <div class="sheets-list">Sheets: INCOME, BALANCE, CASHFLOW, FUNDING</div>
+          <div class="click-hint">&#9654; Click to explore cells</div>
+        </div>
+
+        <!-- Group 5: Monthly -->
+        <div class="narrative-block">
+          <h3><span class="badge badge-calc">DETAIL</span> Monthly Detailed Financials</h3>
+          <p><strong>INCOME-MOS</strong> and <strong>CASHFLOW-MOS</strong> break down the annual projections into monthly and quarterly periods for closer monitoring during the first year.</p>
+          <div class="sheets-list">Sheets: INCOME-MOS, CASHFLOW-MOS</div>
+          <div class="click-hint">&#9654; Click to explore cells</div>
+        </div>
+
+        <!-- Group 6: Outputs -->
+        <div class="narrative-block">
+          <h3><span class="badge badge-output">OUTPUTS</span> Outputs &amp; Valuation</h3>
+          <p><strong>BREAKEVEN</strong> calculates the revenue needed to cover all costs. <strong>SUMMARY</strong> consolidates key metrics across the model. <strong>VAL-1</strong> and <strong>VAL-2</strong> estimate company valuation using different methods.</p>
+          <div class="sheets-list">Sheets: BREAKEVEN, SUMMARY, VAL-1, VAL-2</div>
+          <div class="click-hint">&#9654; Click to explore cells</div>
+        </div>
+
+      </div>
+
+      <!-- RIGHT: Flow sidebar -->
+      <div class="flow-sidebar">
+        <div class="flow-sidebar-inner">
+          <div class="flow-title">Model Flow</div>
+
+          <div class="flow-group">
+            <div class="group-name">Inputs &amp; Assumptions</div>
+            <div class="group-sheets">WELCOME, INSTRUCTIONS</div>
+          </div>
+          <div class="flow-arrow">&#9660;</div>
+
+          <div class="flow-group">
+            <div class="group-name">Market &amp; Revenue</div>
+            <div class="group-sheets">COMPS, REVENUE, PERSONNEL</div>
+          </div>
+          <div class="flow-arrow">&#9660;</div>
+
+          <div class="flow-group" style="border-left: 3px solid #4a6cf7;">
+            <div class="group-name">Cost &amp; Expenses</div>
+            <div class="group-sheets">COST OF REV, OPER EXP, EXTRA, TAXES, PROP &amp; EQUIP, WORKCAP</div>
+          </div>
+          <div class="flow-arrow">&#9660;</div>
+
+          <div class="flow-group">
+            <div class="group-name">Financial Statements</div>
+            <div class="group-sheets">INCOME, BALANCE, CASHFLOW, FUNDING</div>
+          </div>
+          <div class="flow-arrow">&#9660;</div>
+
+          <div class="flow-group">
+            <div class="group-name">Monthly Detail</div>
+            <div class="group-sheets">INCOME-MOS, CASHFLOW-MOS</div>
+          </div>
+          <div class="flow-arrow">&#9660;</div>
+
+          <div class="flow-group">
+            <div class="group-name">Outputs &amp; Valuation</div>
+            <div class="group-sheets">BREAKEVEN, SUMMARY, VAL-1, VAL-2</div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- EXPORT -->
+  <div class="export-section">
+    <button class="export-btn">&#128196; &nbsp; Download Markdown Report</button>
+  </div>
+
+  <!-- TECHNICAL DETAILS (collapsed) -->
+  <div class="tech-details">
+    <button class="tech-toggle">
+      <span>&#9654; &nbsp; Technical Details (21 sheets · 5,194 cells · 3,510 formulas · Health Score: 79/C)</span>
+      <span style="font-size:12px; color:#aaa;">expand</span>
+    </button>
+  </div>
+
+</div>
+
+</body>
+</html>
