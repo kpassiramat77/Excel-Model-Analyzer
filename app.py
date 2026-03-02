@@ -670,7 +670,7 @@ def _render_sheet_cell_table(
         sheet_name, connections["feeds_from"], connections["feeds_into"]
     )
     if diagram_bytes:
-        st.image(diagram_bytes, use_container_width=True)
+        st.image(diagram_bytes, width=500)
 
     # Layer 2: Internal row grouping badges
     n_in = len(structure["input_rows"])
