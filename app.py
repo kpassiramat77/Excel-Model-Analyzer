@@ -1141,8 +1141,8 @@ if uploaded_files and uploaded_file is not None:
 
         st.markdown("---")
 
-        st.header("Cell Explorer")
-        st.caption("Explore cell dependencies and details")
+        st.header("Explore cells")
+        st.caption("Cell dependencies and details")
 
         explorer_sheet = st.selectbox(
             "Sheet",
@@ -1510,17 +1510,17 @@ if uploaded_files and uploaded_file is not None:
             st.subheader("Export Report")
             markdown_report = parser.export_to_markdown()
             st.download_button(
-                label="📥 Download Markdown Report",
+                label="Download Markdown report",
                 data=markdown_report,
                 file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_analysis.md",
                 mime="text/markdown",
             )
 
             st.divider()
-            st.subheader("Export Blueprint (Machine)")
+            st.subheader("Structured data export")
 
             if "machine_blueprint" not in _cache:
-                with st.spinner("Building machine blueprint..."):
+                with st.spinner("Building analysis..."):
                     _cache["machine_blueprint"] = build_machine_blueprint(parser)
                     st.session_state.llm_cache = _cache
 
@@ -1533,9 +1533,9 @@ if uploaded_files and uploaded_file is not None:
             c3.metric("Measures", len(machine_blueprint.get("measures", [])))
 
             st.download_button(
-                label="📥 Download Machine Blueprint (.json)",
+                label="Download structured data (.json)",
                 data=blueprint_json,
-                file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_machine_blueprint.json",
+                file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_structure.json",
                 mime="application/json",
             )
 
@@ -1546,9 +1546,9 @@ if uploaded_files and uploaded_file is not None:
                 st.session_state.llm_cache = _cache
 
             st.download_button(
-                label="📥 Download Human Blueprint (.md)",
+                label="Download technical documentation (.md)",
                 data=_cache["human_blueprint_md"],
-                file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_human_blueprint.md",
+                file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_technical.md",
                 mime="text/markdown",
             )
 
