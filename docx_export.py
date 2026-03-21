@@ -10,6 +10,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
+import networkx as nx
 
 from docx import Document
 from docx.shared import Inches, Pt, RGBColor
@@ -81,19 +82,50 @@ def _get_badge_label(sheets: list[str], input_set: set[str], output_set: set[str
 # Flow diagram (matplotlib -> PNG bytes)
 # ---------------------------------------------------------------------------
 
+def _get_graphviz_positions(ordered_groups: list[str]) -> dict[str, tuple[float, float]] | None:
+    """Get node positions from Graphviz dot layout. Returns None if Graphviz unavailable."""
+    if not ordered_groups:
+        return None
+    try:
+        G = nx.DiGraph()
+        for i, g in enumerate(ordered_groups):
+            G.add_node(g)
+            if i < len(ordered_groups) - 1:
+                G.add_edge(ordered_groups[i], ordered_groups[i + 1])
+        pos = nx.drawing.nx_pydot.graphviz_layout(G, prog="dot")
+        return pos
+    except Exception:
+        return None
+
+
 def generate_flow_diagram_image(
     ordered_groups: list[str],
     group_lookup: dict[str, list[str]],
     input_set: set[str],
     output_set: set[str],
 ) -> bytes:
-    """Render the grouped model flow as a vertical diagram and return PNG bytes."""
+    """Render the grouped model flow as a vertical diagram and return PNG bytes.
+    Uses Graphviz layout when available, otherwise manual hierarchical layout.
+    """
     n = len(ordered_groups) if ordered_groups else 1
     fig_height = max(3, n * 1.6)
     fig, ax = plt.subplots(figsize=(6.5, fig_height))
-    ax.set_xlim(0, 10)
-    ax.set_ylim(0, n * 1.6 + 0.5)
     ax.axis("off")
+
+    gv_pos = _get_graphviz_positions(ordered_groups)
+    if gv_pos and len(gv_pos) == len(ordered_groups):
+        x_vals = [gv_pos[g][0] for g in ordered_groups]
+        y_vals = [gv_pos[g][1] for g in ordered_groups]
+        x_min, x_max = min(x_vals), max(x_vals)
+        y_min, y_max = min(y_vals), max(y_vals)
+        x_range = x_max - x_min or 1
+        y_range = y_max - y_min or 1
+        scale_x = 8 / x_range
+        scale_y = (fig_height - 1) / y_range
+        scale = min(scale_x, scale_y)
+        ox, oy = (10 - (x_min + x_max) * scale / 2) / 2, 0.5
+    else:
+        gv_pos = None
 
     box_w, box_h = 7, 1.1
     x_center = 5
@@ -106,28 +138,49 @@ def generate_flow_diagram_image(
         fill = tuple(c / 255 for c in colors["fill"])
         border = tuple(c / 255 for c in colors["border"])
 
-        y = (n - 1 - i) * 1.6 + 0.4
+        if gv_pos:
+            gx, gy = gv_pos[group_name]
+            y = oy + (gy - y_min) * scale
+            x_center_i = ox + (gx - x_min) * scale
+            x_left_i = x_center_i - box_w / 2
+        else:
+            y = (n - 1 - i) * 1.6 + 0.4
+            x_left_i = x_left
+            x_center_i = x_center
 
         rect = mpatches.FancyBboxPatch(
-            (x_left, y), box_w, box_h,
+            (x_left_i, y), box_w, box_h,
             boxstyle="round,pad=0.15",
             facecolor=fill, edgecolor=border, linewidth=2,
         )
         ax.add_patch(rect)
 
-        ax.text(x_center, y + 0.68, group_name,
+        rect_center_x = x_left_i + box_w / 2
+        ax.text(rect_center_x, y + 0.68, group_name,
                 ha="center", va="center", fontsize=11, fontweight="bold",
                 color=tuple(c / 255 for c in colors["text"]))
 
         sheet_label = ", ".join(sheets) if len(sheets) <= 4 else ", ".join(sheets[:4]) + f" +{len(sheets)-4}"
-        ax.text(x_center, y + 0.32, sheet_label,
+        ax.text(rect_center_x, y + 0.32, sheet_label,
                 ha="center", va="center", fontsize=8, color=(0.4, 0.4, 0.4))
 
         if i < n - 1:
-            arrow_y_start = y
-            arrow_y_end = y - 0.5
-            ax.annotate("", xy=(x_center, arrow_y_end), xytext=(x_center, arrow_y_start),
+            next_group = ordered_groups[i + 1]
+            if gv_pos:
+                ny = oy + (gv_pos[next_group][1] - y_min) * scale
+                arrow_y_end = ny + box_h
+            else:
+                arrow_y_end = y - 0.5
+            ax.annotate("", xy=(rect_center_x, arrow_y_end),
+                        xytext=(rect_center_x, y),
                         arrowprops=dict(arrowstyle="->", color=(0.29, 0.42, 0.97), lw=2))
+
+    if not gv_pos:
+        ax.set_xlim(0, 10)
+        ax.set_ylim(0, n * 1.6 + 0.5)
+    else:
+        ax.set_xlim(0, 10)
+        ax.set_ylim(0, fig_height)
 
     plt.tight_layout(pad=0.3)
     buf = io.BytesIO()
