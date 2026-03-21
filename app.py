@@ -1,5 +1,6 @@
 import io
 import json
+import os
 
 import matplotlib
 matplotlib.use("Agg")
@@ -22,10 +23,31 @@ from architecture_extractor import (
 )
 
 # =============================================================================
+# SAMPLE MODEL
+# =============================================================================
+_SAMPLE_FILE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "Financial Projections Model v6.8.4.xlsx",
+)
+
+
+def _load_sample_file():
+    """Load the sample Excel file as a file-like object for parsing."""
+    if not os.path.isfile(_SAMPLE_FILE_PATH):
+        return None
+    with open(_SAMPLE_FILE_PATH, "rb") as f:
+        data = f.read()
+    buf = io.BytesIO(data)
+    buf.name = "Financial Projections Model v6.8.4.xlsx"
+    buf.size = len(data)
+    return buf
+
+
+# =============================================================================
 # CACHED RESOURCE LOADERS
 # =============================================================================
 
-@st.cache_resource(show_spinner="Parsing workbook...")
+@st.cache_resource(show_spinner="Step 1 of 3: Parsing workbook...")
 def _parse_workbook(_uploaded_file, file_key: str) -> ExcelParser:
     """Cache the parsed workbook so it survives Streamlit reruns."""
     _uploaded_file.seek(0)
@@ -830,7 +852,7 @@ def _generate_cell_description(cell_data: dict, precedents: list) -> str:
 # =============================================================================
 # PAGE CONFIG
 # =============================================================================
-st.set_page_config(page_title="Excel Model Analyzer", layout="wide", page_icon="📊")
+st.set_page_config(page_title="Excel Model Explorer", layout="wide", page_icon="📊")
 
 # Page-level styling
 st.markdown("""
@@ -856,20 +878,66 @@ if "cached_file_key" not in st.session_state:
     st.session_state.cached_file_key = None
 if "chat_open" not in st.session_state:
     st.session_state.chat_open = False
-
-st.title("📊 Excel Model Analyzer")
-st.caption("Upload an Excel file. Understand what it does in 30 seconds.")
+if "using_sample" not in st.session_state:
+    st.session_state.using_sample = False
 
 # =============================================================================
-# 1) UPLOAD
+# WELCOME & VALUE PROPOSITION
 # =============================================================================
-st.header("1) Upload Excel File(s)")
+st.title("Excel Model Explorer")
+st.markdown(
+    "**Understand complex Excel rating models in minutes.** "
+    "Generate documentation and identify gaps automatically."
+)
+st.markdown(
+    "This tool helps teams analyze Excel-based rating models and generate clear documentation, "
+    "summaries, and review points in minutes—especially when documentation is missing or the "
+    "original model owner is unavailable."
+)
+st.caption("No account needed. Files processed locally. Analysis typically takes 30–60 seconds.")
+
+st.markdown("---")
+st.markdown("**Why this matters:**")
+why_cols = st.columns(4)
+with why_cols[0]:
+    st.markdown("- Speeds up model understanding")
+with why_cols[1]:
+    st.markdown("- Reduces dependency on a single expert")
+with why_cols[2]:
+    st.markdown("- Supports model validation and review")
+with why_cols[3]:
+    st.markdown("- Helps document legacy Excel models faster")
+st.markdown("---")
+
+# =============================================================================
+# UPLOAD
+# =============================================================================
+st.header("Upload Excel Model")
+
+# Try with sample or upload
 uploaded_files = st.file_uploader(
     "Upload Excel file(s)",
     type=["xlsx", "xlsm", "xls"],
     accept_multiple_files=True,
-    help="Supported formats: .xlsx, .xlsm (Excel with macros), .xls (legacy Excel). Upload up to 10 files."
+    help="Supported formats: .xlsx, .xlsm (Excel with macros), .xls (legacy Excel). Upload up to 10 files.",
 )
+
+# If user uploaded via widget, clear sample mode
+if uploaded_files:
+    st.session_state.using_sample = False
+
+# Try with sample: when no upload yet, offer sample
+sample_available = os.path.isfile(_SAMPLE_FILE_PATH)
+if sample_available and not uploaded_files:
+    if st.button("Try with sample", type="secondary"):
+        st.session_state.using_sample = True
+        st.rerun()
+
+if st.session_state.get("using_sample") and not uploaded_files:
+    sample_file = _load_sample_file()
+    if sample_file:
+        uploaded_files = [sample_file]
+        st.info("Using sample model: **Financial Projections Model v6.8.4.xlsx**. Upload a file above to analyze your own.")
 
 if uploaded_files:
     if len(uploaded_files) > 10:
@@ -934,14 +1002,13 @@ if uploaded_files and uploaded_file is not None:
     _cache = st.session_state.llm_cache
 
     # =========================================================================
-    # 2) What This Model Does (LLM Summary)
+    # Business Summary
     # =========================================================================
     st.markdown("---")
-    st.markdown('<div class="section-label">Section 1</div>', unsafe_allow_html=True)
-    st.header("What This Model Does")
+    st.header("Business Summary")
 
     if "model_summary" not in _cache:
-        with st.spinner("Generating model summary..."):
+        with st.spinner("Step 2 of 3: Generating model summary..."):
             _cache["model_summary"] = generate_model_summary(parser)
     model_summary = _cache["model_summary"]
 
@@ -953,15 +1020,20 @@ if uploaded_files and uploaded_file is not None:
         unsafe_allow_html=True,
     )
 
+    all_findings = parser.get_key_findings()
+    non_warning_findings = [f.replace("⚠️ ", "") for f in all_findings if not f.startswith("⚠️")]
+    if non_warning_findings:
+        st.caption("Key structure: " + " · ".join(non_warning_findings[:5]))
+
     # =========================================================================
-    # 3) How This Model Works (Per-Group Narrative Cards + Flow Sidebar)
+    # Model Documentation
     # =========================================================================
-    st.markdown('<div class="section-label">Section 2</div>', unsafe_allow_html=True)
-    st.header("How This Model Works")
+    st.markdown("---")
+    st.header("Model Documentation")
     st.caption("Click any group to see the cells inside each sheet.")
 
     if "sheet_groups" not in _cache:
-        with st.spinner("Analyzing model structure..."):
+        with st.spinner("Step 3 of 3: Analyzing model structure..."):
             _cache["sheet_groups"] = generate_sheet_groups(parser)
             sg = _cache["sheet_groups"]
             if sg and "groups" in sg:
@@ -1140,26 +1212,18 @@ if uploaded_files and uploaded_file is not None:
                     sheet_summary=summary,
                 )
 
-    # =========================================================================
-    # 4) Key Findings
-    # =========================================================================
-    st.markdown('<div class="section-label">Section 3</div>', unsafe_allow_html=True)
-    st.header("Key Findings")
-
-    findings = parser.get_key_findings()
-    for finding in findings:
-        if finding.startswith("⚠️"):
-            st.warning(finding)
-        else:
-            st.markdown(f"- {finding}")
+    findings_warnings = [f for f in all_findings if f.startswith("⚠️")]
+    if findings_warnings:
+        for w in findings_warnings:
+            st.warning(w)
 
     # =========================================================================
-    # Generate Documentation button
+    # Export
     # =========================================================================
     st.markdown("---")
-    st.markdown('<div class="section-label">Export</div>', unsafe_allow_html=True)
+    st.subheader("Export")
 
-    if st.button("📄 Generate Word Documentation", use_container_width=True):
+    if st.button("Download Documentation (.docx)", use_container_width=True):
         with st.spinner("Building documentation... This may take a moment."):
             docx_buf = build_documentation(
                 parser=parser,
@@ -1171,7 +1235,7 @@ if uploaded_files and uploaded_file is not None:
             )
         base_name = uploaded_file.name.rsplit(".", 1)[0]
         st.download_button(
-            label="⬇️ Download Documentation (.docx)",
+            label="Download Documentation (.docx)",
             data=docx_buf,
             file_name=f"{base_name}_documentation.docx",
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -1182,7 +1246,7 @@ if uploaded_files and uploaded_file is not None:
     # =========================================================================
     # TECHNICAL DETAILS -- everything below is collapsed by default
     # =========================================================================
-    with st.expander("🔧 Technical Details", expanded=False):
+    with st.expander("Detailed Technical View", expanded=False):
 
         is_xlsm = uploaded_file.name.lower().endswith('.xlsm')
         tab_labels = ["Summary", "Health", "Dependencies", "Sheet Details", "Export"]
