@@ -635,7 +635,7 @@ def _generate_sheet_connection_diagram(
     plt.tight_layout(pad=0.2)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=150, bbox_inches="tight",
-                facecolor="#f8f9fa", edgecolor="none")
+                facecolor="#1a1d24", edgecolor="none")
     plt.close(fig)
     buf.seek(0)
     return buf.read()
@@ -683,7 +683,7 @@ def _render_sheet_cell_table(
     """Render a sheet's cell table with humanized formulas and inline cell details."""
     if sheet_summary:
         st.markdown(
-            f'<p style="color: #555; font-size: 0.95em; margin-bottom: 12px;">{sheet_summary}</p>',
+            f'<p style="color: #8b949e; font-size: 0.95em; margin-bottom: 12px;">{sheet_summary}</p>',
             unsafe_allow_html=True,
         )
 
@@ -727,7 +727,7 @@ def _render_sheet_cell_table(
         detail_parts.append(f'<b style="color:#e65100;">Outputs:</b> {", ".join(output_labels)}')
     if detail_parts:
         st.markdown(
-            f'<p style="font-size:12px; color:#555; margin:0 0 8px 0;">'
+            f'<p style="font-size:12px; color:#8b949e; margin:0 0 8px 0;">'
             f'{" &nbsp;|&nbsp; ".join(detail_parts)}</p>',
             unsafe_allow_html=True,
         )
@@ -741,8 +741,8 @@ def _render_sheet_cell_table(
     narrative = _cache[narr_key]
     if narrative and not narrative.startswith("["):
         st.markdown(
-            f'<div style="background:#fff; border-left:3px solid #4a6cf7; padding:10px 14px; '
-            f'border-radius:6px; font-size:13px; color:#444; line-height:1.6; margin-bottom:12px;">'
+        f'<div style="background:#1a1d24; border-left:3px solid #6b8cce; padding:10px 14px; '
+        f'border-radius:6px; font-size:13px; color:#c9d1d9; line-height:1.6; margin-bottom:12px;">'
             f'{narrative}</div>',
             unsafe_allow_html=True,
         )
@@ -760,9 +760,9 @@ def _render_sheet_cell_table(
                 unsafe_allow_html=True,
             )
             st.markdown(
-                '<div style="background: #fff; border-left: 3px solid #4a6cf7; '
+                '<div style="background: #1a1d24; border-left: 3px solid #6b8cce; '
                 'padding: 12px 16px; border-radius: 6px; font-size: 13px; '
-                'color: #444; line-height: 1.7; white-space: pre-wrap;">'
+                'color: #c9d1d9; line-height: 1.7; white-space: pre-wrap;">'
                 + "<br>".join(tb)
                 + '</div>',
                 unsafe_allow_html=True,
@@ -854,16 +854,16 @@ def _generate_cell_description(cell_data: dict, precedents: list) -> str:
 # =============================================================================
 st.set_page_config(page_title="Excel Model Explorer", layout="wide", page_icon="📊")
 
-# Page-level styling
+# Page-level styling (dark theme)
 st.markdown("""
 <style>
-    .stApp { background-color: #f8f9fa; }
-    section[data-testid="stSidebar"] { background-color: #fff; }
-    h1 { color: #1a1a2e !important; }
-    h2, h3 { color: #1a1a2e !important; }
+    .stApp { background-color: #0e1117; }
+    section[data-testid="stSidebar"] { background-color: #1a1d24; }
+    h1, h2, h3 { color: #e6edf3 !important; }
+    .stMarkdown p { color: #c9d1d9; }
     .section-label {
         font-size: 11px; text-transform: uppercase; letter-spacing: 1.5px;
-        color: #4a6cf7; font-weight: 600; margin-bottom: 4px;
+        color: #6b8cce; font-weight: 600; margin-bottom: 4px;
     }
 </style>
 """, unsafe_allow_html=True)
@@ -1013,9 +1013,9 @@ if uploaded_files and uploaded_file is not None:
     model_summary = _cache["model_summary"]
 
     st.markdown(
-        f'<div style="background: #fff; border-radius: 12px; padding: 24px 28px; '
-        f'border-left: 4px solid #4a6cf7; box-shadow: 0 1px 3px rgba(0,0,0,0.06); '
-        f'line-height: 1.7; font-size: 15px; color: #333;">'
+        f'<div style="background: #1a1d24; border-radius: 12px; padding: 24px 28px; '
+        f'border-left: 4px solid #6b8cce; box-shadow: 0 1px 3px rgba(0,0,0,0.3); '
+        f'line-height: 1.7; font-size: 15px; color: #e6edf3;">'
         f'{model_summary}</div>',
         unsafe_allow_html=True,
     )
@@ -1124,11 +1124,11 @@ if uploaded_files and uploaded_file is not None:
             sheets = group_lookup.get(group_name, [])
             _, _, _, bcolor = _get_group_badge(sheets)
             st.markdown(
-                f'<div style="background: #fff; border-radius: 10px; padding: 12px 14px; '
+                f'<div style="background: #1a1d24; border-radius: 10px; padding: 12px 14px; '
                 f'margin-bottom: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); '
                 f'border-left: 4px solid {bcolor};">'
-                f'<div style="font-size: 12px; font-weight: 600; color: #1a1a2e;">{group_name}</div>'
-                f'<div style="font-size: 11px; color: #888; margin-top: 2px;">{", ".join(sheets)}</div>'
+                f'<div style="font-size: 12px; font-weight: 600; color: #e6edf3;">{group_name}</div>'
+                f'<div style="font-size: 11px; color: #8b949e; margin-top: 2px;">{", ".join(sheets)}</div>'
                 f'</div>',
                 unsafe_allow_html=True,
             )
@@ -1221,16 +1221,16 @@ if uploaded_files and uploaded_file is not None:
         narrative = group_narratives.get(group_name, "")
 
         st.markdown(
-            f'<div style="background: #fff; border-radius: 12px; padding: 20px 24px; '
+            f'<div style="background: #1a1d24; border-radius: 12px; padding: 20px 24px; '
             f'margin-bottom: 16px; box-shadow: 0 2px 6px rgba(0,0,0,0.06); '
             f'border-left: 4px solid {border_color};">'
             f'<h4 style="margin: 0 0 8px 0; display: flex; align-items: center; gap: 8px;">'
             f'<span style="background: {badge_bg}; color: {badge_fg}; font-size: 11px; '
             f'padding: 2px 10px; border-radius: 12px; font-weight: 600;">{badge_label}</span>'
             f'{group_name}</h4>'
-            f'<p style="font-size: 14px; color: #555; line-height: 1.6; margin: 0 0 8px 0;">'
+            f'<p style="font-size: 14px; color: #c9d1d9; line-height: 1.6; margin: 0 0 8px 0;">'
             f'{narrative}</p>'
-            f'<span style="font-size: 13px; color: #888;">Sheets: {", ".join(sheets)}</span>'
+            f'<span style="font-size: 13px; color: #8b949e;">Sheets: {", ".join(sheets)}</span>'
             f'</div>',
             unsafe_allow_html=True,
         )
@@ -1687,7 +1687,7 @@ if uploaded_files and uploaded_file is not None:
 
         chat_panel.float(
             "position: fixed; bottom: 2rem; right: 2rem; width: 28rem; "
-            "background-color: white; border-radius: 16px; padding: 1.2rem; "
+            "background-color: #1a1d24; border-radius: 16px; padding: 1.2rem; "
             "box-shadow: 0 8px 32px rgba(0,0,0,0.15); "
             "border: 1px solid #e0e0e0; z-index: 998;"
         )
