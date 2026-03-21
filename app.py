@@ -1025,6 +1025,30 @@ if uploaded_files and uploaded_file is not None:
     if non_warning_findings:
         st.caption("Key structure: " + " · ".join(non_warning_findings[:5]))
 
+    # Confidence indicator (blueprint built in Step 3)
+    blueprint = _cache.get("machine_blueprint")
+    if not blueprint:
+        blueprint = build_machine_blueprint(parser)
+        _cache["machine_blueprint"] = blueprint
+        st.session_state.llm_cache = _cache
+    health = parser.calculate_model_health()
+    diag = blueprint.get("diagnostics", {})
+    ambiguous = len(diag.get("ambiguous_rows", []))
+    score = health.get("score", 100)
+    if score >= 80 and ambiguous == 0:
+        conf_label, conf_color = "High", "#2e7d32"
+    elif score >= 60 or ambiguous < 5:
+        conf_label, conf_color = "Medium", "#f57c00"
+    else:
+        conf_label, conf_color = "Low", "#c62828"
+    param_count = len(blueprint.get("parameters", []))
+    st.markdown(
+        f'Interpretation confidence: <span style="color:{conf_color};font-weight:600;">{conf_label}</span>'
+        f" · {param_count} assumptions detected"
+        + (f" · {ambiguous} may need SME review" if ambiguous else ""),
+        unsafe_allow_html=True,
+    )
+
     # =========================================================================
     # Model Documentation
     # =========================================================================
@@ -1042,6 +1066,7 @@ if uploaded_files and uploaded_file is not None:
             else:
                 _cache["group_narratives"] = {}
                 _cache["sheet_summaries"] = {}
+            _cache["machine_blueprint"] = build_machine_blueprint(parser)
 
     sheet_groups = _cache["sheet_groups"]
     group_narratives = _cache["group_narratives"]
@@ -1211,6 +1236,85 @@ if uploaded_files and uploaded_file is not None:
                     key_suffix=f"card_{i}",
                     sheet_summary=summary,
                 )
+
+    # =========================================================================
+    # Inputs and Outputs
+    # =========================================================================
+    st.markdown("---")
+    with st.expander("Inputs and Outputs", expanded=False):
+        inp_sheets = classification.get("input", [])
+        out_sheets = classification.get("output", [])
+        calc_sheets = classification.get("calculation", [])
+        if inp_sheets:
+            st.markdown(f"**Input sheets:** {', '.join(inp_sheets)}")
+        if out_sheets:
+            st.markdown(f"**Output sheets:** {', '.join(out_sheets)}")
+        if calc_sheets:
+            st.markdown(f"**Calculation sheets:** {', '.join(calc_sheets[:10])}{'...' if len(calc_sheets) > 10 else ''}")
+        measures = blueprint.get("measures", [])
+        if measures:
+            st.markdown(f"**Key outputs ({len(measures)}):** " + ", ".join(m.get("label", "") for m in measures[:8]))
+
+    # =========================================================================
+    # Key Assumptions
+    # =========================================================================
+    st.markdown("---")
+    with st.expander("Key Assumptions", expanded=False):
+        params = blueprint.get("parameters", [])
+        if params:
+            for p in params[:20]:
+                label = p.get("label", "Unknown")
+                sheet = p.get("sheet", "")
+                ptype = p.get("parameter_type", "")
+                st.markdown(f"- **{label}** ({sheet})" + (f" — {ptype}" if ptype else ""))
+            if len(params) > 20:
+                st.caption(f"Showing 20 of {len(params)} assumptions.")
+        else:
+            st.info("No assumptions detected. The model may use only calculated values.")
+
+    # =========================================================================
+    # Potential Gaps and Risks
+    # =========================================================================
+    st.markdown("---")
+    with st.expander("Potential Gaps and Risks", expanded=False):
+        risks = blueprint.get("risks", [])
+        if risks:
+            for r in risks[:15]:
+                severity = r.get("severity", "medium")
+                detail = r.get("detail", "")
+                cat = r.get("category", "")
+                icon = "⚠️" if severity == "high" else "•"
+                st.markdown(f"{icon} **{detail}**" + (f" ({cat})" if cat else ""))
+            if len(risks) > 15:
+                st.caption(f"Showing 15 of {len(risks)} items.")
+        else:
+            st.success("No significant gaps or risks detected.")
+
+    # =========================================================================
+    # Recommended Review Areas
+    # =========================================================================
+    st.markdown("---")
+    with st.expander("Recommended Review Areas", expanded=False):
+        review_items = []
+        for r in risks[:8]:
+            d = r.get("detail", "")
+            c = r.get("category", "")
+            if "external" in c or "External" in d:
+                review_items.append("Confirm external file dependencies are still valid")
+            elif "hidden" in c or "Hidden" in d:
+                review_items.append("Review hidden sheets for relevance")
+            elif "circular" in str(d).lower():
+                review_items.append("Validate circular references are intentional")
+            elif "ambiguous" in c:
+                review_items.append("Clarify ambiguous row structures with SME")
+            else:
+                review_items.append(f"Review: {d[:80]}{'...' if len(d) > 80 else ''}")
+        review_items = list(dict.fromkeys(review_items))  # dedupe
+        if review_items:
+            for i, item in enumerate(review_items[:8], 1):
+                st.markdown(f"{i}. {item}")
+        else:
+            st.info("No specific review areas identified.")
 
     findings_warnings = [f for f in all_findings if f.startswith("⚠️")]
     if findings_warnings:
