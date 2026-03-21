@@ -16,7 +16,7 @@ from streamlit_float import float_init
 from parser import ExcelParser
 from vba_parser import VbaParser
 from cell_utils import generate_cell_description
-from docx_export import build_documentation
+from docx_export import build_documentation, build_one_page_summary
 from architecture_extractor import (
     build_machine_blueprint,
     render_human_blueprint_markdown,
@@ -1053,8 +1053,15 @@ if uploaded_files and uploaded_file is not None:
     # Model Documentation
     # =========================================================================
     st.markdown("---")
-    st.header("Model Documentation")
-    st.caption("Click any group to see the cells inside each sheet.")
+    doc_h1, doc_btn = st.columns([4, 1])
+    with doc_h1:
+        st.header("Model Documentation")
+        st.caption("Click any group to see the cells inside each sheet.")
+    with doc_btn:
+        if "human_blueprint_md" not in _cache:
+            _cache["human_blueprint_md"] = render_human_blueprint_markdown(blueprint)
+            st.session_state.llm_cache = _cache
+        st.download_button("Export .md", data=_cache["human_blueprint_md"], file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_documentation.md", mime="text/markdown", key="dl_md")
 
     if "sheet_groups" not in _cache:
         with st.spinner("Step 3 of 3: Analyzing model structure..."):
@@ -1327,8 +1334,10 @@ if uploaded_files and uploaded_file is not None:
     st.markdown("---")
     st.subheader("Export")
 
-    if st.button("Download Documentation (.docx)", use_container_width=True):
-        with st.spinner("Building documentation... This may take a moment."):
+    base_name = uploaded_file.name.rsplit(".", 1)[0]
+    exp_col1, exp_col2 = st.columns(2)
+    with exp_col1:
+        if "docx_bytes" not in _cache:
             docx_buf = build_documentation(
                 parser=parser,
                 model_summary=model_summary,
@@ -1337,12 +1346,47 @@ if uploaded_files and uploaded_file is not None:
                 sheet_summaries=sheet_summaries,
                 filename=uploaded_file.name,
             )
-        base_name = uploaded_file.name.rsplit(".", 1)[0]
+            _cache["docx_bytes"] = docx_buf.getvalue()
         st.download_button(
-            label="Download Documentation (.docx)",
-            data=docx_buf,
+            label="Download full documentation (.docx)",
+            data=_cache["docx_bytes"],
             file_name=f"{base_name}_documentation.docx",
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            use_container_width=True,
+            key="dl_full",
+        )
+    with exp_col2:
+        assumptions_list = [p.get("label", "") for p in blueprint.get("parameters", [])[:5]]
+        risks_list = [r.get("detail", "") for r in blueprint.get("risks", [])[:5]]
+        review_list = []
+        for r in risks[:5]:
+            d = r.get("detail", "")
+            c = r.get("category", "")
+            if "external" in c:
+                review_list.append("Confirm external file dependencies")
+            elif "hidden" in c:
+                review_list.append("Review hidden sheets")
+            elif "circular" in str(d).lower():
+                review_list.append("Validate circular references")
+            elif "ambiguous" in c:
+                review_list.append("Clarify ambiguous structures with SME")
+            else:
+                review_list.append(d[:60] + ("..." if len(d) > 60 else ""))
+        review_list = list(dict.fromkeys(review_list))
+        one_page_buf = build_one_page_summary(
+            model_summary=model_summary,
+            filename=uploaded_file.name,
+            assumptions=assumptions_list or None,
+            risks=risks_list or None,
+            review_areas=review_list or None,
+        )
+        st.download_button(
+            label="Download one-page summary (.docx)",
+            data=one_page_buf,
+            file_name=f"{base_name}_summary.docx",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            use_container_width=True,
+            key="dl_onepage",
         )
 
     st.markdown("---")
