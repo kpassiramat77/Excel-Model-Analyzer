@@ -21,8 +21,8 @@ build/
 .DS_Store
 Thumbs.db
 
-# Streamlit
-.streamlit/
+# Streamlit (keep config.toml for theme, exclude secrets)
+.streamlit/secrets.toml
 
 # Test data files
 TestFiles/
