@@ -1,5 +1,7 @@
+import base64
 import io
 import json
+import os
 
 import matplotlib
 matplotlib.use("Agg")
@@ -15,17 +17,50 @@ from streamlit_float import float_init
 from parser import ExcelParser
 from vba_parser import VbaParser
 from cell_utils import generate_cell_description
-from docx_export import build_documentation
+from docx_export import build_documentation, build_one_page_summary, generate_flow_diagram_image
 from architecture_extractor import (
     build_machine_blueprint,
     render_human_blueprint_markdown,
 )
 
 # =============================================================================
+# SAMPLE MODEL
+# =============================================================================
+_SAMPLE_FILE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "Financial Projections Model v6.8.4.xlsx",
+)
+_LOGO_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "excel-analyzer-showcase-NMfEfDtSeMVg7SJXBsMfJj.jpg",
+)
+
+
+def _load_logo_base64() -> str:
+    """Load logo as base64 for inline display. Returns empty string if file missing."""
+    if not os.path.isfile(_LOGO_PATH):
+        return ""
+    with open(_LOGO_PATH, "rb") as f:
+        return base64.b64encode(f.read()).decode("utf-8")
+
+
+def _load_sample_file():
+    """Load the sample Excel file as a file-like object for parsing."""
+    if not os.path.isfile(_SAMPLE_FILE_PATH):
+        return None
+    with open(_SAMPLE_FILE_PATH, "rb") as f:
+        data = f.read()
+    buf = io.BytesIO(data)
+    buf.name = "Financial Projections Model v6.8.4.xlsx"
+    buf.size = len(data)
+    return buf
+
+
+# =============================================================================
 # CACHED RESOURCE LOADERS
 # =============================================================================
 
-@st.cache_resource(show_spinner="Parsing workbook...")
+@st.cache_resource(show_spinner="Step 1 of 3: Parsing workbook...")
 def _parse_workbook(_uploaded_file, file_key: str) -> ExcelParser:
     """Cache the parsed workbook so it survives Streamlit reruns."""
     _uploaded_file.seek(0)
@@ -72,7 +107,7 @@ def _call_llm(system_msg: str, user_msg: str, max_tokens: int = 800) -> str:
                 {"role": "system", "content": system_msg},
                 {"role": "user", "content": user_msg},
             ],
-            temperature=0.7,
+            temperature=0,
             max_completion_tokens=max_tokens,
         )
         return response.choices[0].message.content.strip()
@@ -89,7 +124,7 @@ def _call_llm_chat(messages: list[dict[str, str]], max_tokens: int = 1200) -> st
         response = client.chat.completions.create(
             model=st.session_state.selected_model,
             messages=messages,
-            temperature=0.4,
+            temperature=0,
             max_completion_tokens=max_tokens,
         )
         return response.choices[0].message.content.strip()
@@ -107,7 +142,7 @@ def _stream_llm_chat(messages: list[dict[str, str]], max_tokens: int = 1200):
         stream = client.chat.completions.create(
             model=st.session_state.selected_model,
             messages=messages,
-            temperature=0.4,
+            temperature=0,
             max_completion_tokens=max_tokens,
             stream=True,
         )
@@ -436,6 +471,59 @@ def generate_model_summary(parser: ExcelParser) -> str:
     )
 
 
+def generate_business_goal(parser: ExcelParser) -> str:
+    """LLM: 1-2 sentences stating the business purpose of the model."""
+    context = parser.get_llm_context()
+    return _call_llm(
+        system_msg="You are a business analyst. Be concise and direct.",
+        user_msg=(
+            "Based on the Excel workbook structure below, write 1-2 sentences stating "
+            "the business goal or purpose of this model. Examples: 'This model projects "
+            "5-year revenue and EBITDA for budget planning.' or 'This model calculates "
+            "premium rates by exposure and loss trends.' Use business language, not "
+            "technical jargon.\n\n"
+            f"{context}"
+        ),
+        max_tokens=150,
+    )
+
+
+def generate_user_guide(
+    parser: ExcelParser,
+    ordered_groups: list[str],
+    group_lookup: dict[str, list[str]],
+    classification: dict[str, list[str]],
+    blueprint: dict,
+) -> str:
+    """LLM: step-by-step user guide for how to use the Excel model."""
+    input_sheets = ", ".join(classification.get("input", [])) or "N/A"
+    output_sheets = ", ".join(classification.get("output", [])) or "N/A"
+    params = blueprint.get("parameters", [])[:15]
+    param_list = ", ".join(p.get("label", "") for p in params if p.get("label")) or "N/A"
+    flow_desc = " → ".join(ordered_groups) if ordered_groups else "N/A"
+
+    context = parser.get_walkthrough_context()
+    return _call_llm(
+        system_msg="You are writing a user guide for business users. Use numbered steps. Be practical and specific.",
+        user_msg=(
+            "Based on the workbook structure below, write a short USER GUIDE (4-7 numbered steps) "
+            "that walks a new user through how to use this Excel model. Each step should be actionable "
+            "and mention specific sheet names where relevant.\n\n"
+            "Use this structure:\n"
+            "- Step 1: What to enter first (inputs/assumptions)\n"
+            "- Steps 2–4: What happens in the middle (calculations – user may not need to edit)\n"
+            "- Final step: Where to find the outputs and what to review\n\n"
+            f"Input sheets: {input_sheets}\n"
+            f"Output sheets: {output_sheets}\n"
+            f"Flow: {flow_desc}\n"
+            f"Key assumptions (examples): {param_list}\n\n"
+            f"WORKBOOK STRUCTURE:\n{context}\n\n"
+            "Return ONLY the user guide text, no headers or markdown. Use numbered format: 1. ... 2. ..."
+        ),
+        max_tokens=500,
+    )
+
+
 def generate_group_narratives(parser: ExcelParser, sheet_groups: dict) -> dict[str, str]:
     """LLM: generate a 2-3 sentence narrative for each group of sheets.
     
@@ -613,7 +701,7 @@ def _generate_sheet_connection_diagram(
     plt.tight_layout(pad=0.2)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=150, bbox_inches="tight",
-                facecolor="#f8f9fa", edgecolor="none")
+                facecolor="#0d1520", edgecolor="none")
     plt.close(fig)
     buf.seek(0)
     return buf.read()
@@ -661,7 +749,7 @@ def _render_sheet_cell_table(
     """Render a sheet's cell table with humanized formulas and inline cell details."""
     if sheet_summary:
         st.markdown(
-            f'<p style="color: #555; font-size: 0.95em; margin-bottom: 12px;">{sheet_summary}</p>',
+            f'<p style="color: #8b949e; font-size: 0.95em; margin-bottom: 12px;">{sheet_summary}</p>',
             unsafe_allow_html=True,
         )
 
@@ -683,14 +771,14 @@ def _render_sheet_cell_table(
 
     badges_html = (
         f'<div style="display:flex; gap:12px; flex-wrap:wrap; margin:8px 0 4px 0;">'
-        f'<span style="background:#e8f5e9; color:#2e7d32; padding:3px 10px; '
-        f'border-radius:12px; font-size:12px; font-weight:600;">'
+        f'<span style="background:rgba(35,134,54,0.25); color:#3fb950; padding:4px 10px; '
+        f'border-radius:8px; font-size:12px; font-weight:600; border:1px solid #238636;">'
         f'{n_in} Input</span>'
-        f'<span style="background:#e3f2fd; color:#1565c0; padding:3px 10px; '
-        f'border-radius:12px; font-size:12px; font-weight:600;">'
+        f'<span style="background:rgba(56,139,253,0.25); color:#58a6ff; padding:4px 10px; '
+        f'border-radius:8px; font-size:12px; font-weight:600; border:1px solid #1f6feb;">'
         f'{n_calc} Calculation</span>'
-        f'<span style="background:#fff3e0; color:#e65100; padding:3px 10px; '
-        f'border-radius:12px; font-size:12px; font-weight:600;">'
+        f'<span style="background:rgba(210,153,34,0.25); color:#d4a72c; padding:4px 10px; '
+        f'border-radius:8px; font-size:12px; font-weight:600; border:1px solid #9e6a03;">'
         f'{n_out} Output</span>'
         f'</div>'
     )
@@ -700,12 +788,12 @@ def _render_sheet_cell_table(
     output_labels = [r["label"] for r in structure["output_rows"] if r["label"]][:8]
     detail_parts = []
     if input_labels:
-        detail_parts.append(f'<b style="color:#2e7d32;">Inputs:</b> {", ".join(input_labels)}')
+        detail_parts.append(f'<b style="color:#3fb950;">Inputs:</b> {", ".join(input_labels)}')
     if output_labels:
-        detail_parts.append(f'<b style="color:#e65100;">Outputs:</b> {", ".join(output_labels)}')
+        detail_parts.append(f'<b style="color:#d4a72c;">Outputs:</b> {", ".join(output_labels)}')
     if detail_parts:
         st.markdown(
-            f'<p style="font-size:12px; color:#555; margin:0 0 8px 0;">'
+            f'<p style="font-size:12px; color:#8b949e; margin:0 0 8px 0;">'
             f'{" &nbsp;|&nbsp; ".join(detail_parts)}</p>',
             unsafe_allow_html=True,
         )
@@ -719,8 +807,8 @@ def _render_sheet_cell_table(
     narrative = _cache[narr_key]
     if narrative and not narrative.startswith("["):
         st.markdown(
-            f'<div style="background:#fff; border-left:3px solid #4a6cf7; padding:10px 14px; '
-            f'border-radius:6px; font-size:13px; color:#444; line-height:1.6; margin-bottom:12px;">'
+        f'<div style="background: #161b22; border-left: 4px solid #58a6ff; border: 1px solid #21262d; padding: 12px 16px; '
+        f'border-radius: 8px; font-size: 14px; color: #b1bac4; line-height: 1.65; margin-bottom: 12px;">'
             f'{narrative}</div>',
             unsafe_allow_html=True,
         )
@@ -733,14 +821,14 @@ def _render_sheet_cell_table(
         tb = getattr(parser, "textbox_content", {}).get(sheet_name, [])
         if tb:
             st.markdown(
-                '<p style="font-size: 12px; font-weight: 600; color: #4a6cf7; '
+                '<p style="font-size: 12px; font-weight: 600; color: #58a6ff; '
                 'margin-bottom: 4px;">Text box content found on this sheet:</p>',
                 unsafe_allow_html=True,
             )
             st.markdown(
-                '<div style="background: #fff; border-left: 3px solid #4a6cf7; '
-                'padding: 12px 16px; border-radius: 6px; font-size: 13px; '
-                'color: #444; line-height: 1.7; white-space: pre-wrap;">'
+                '<div style="background: #161b22; border-left: 4px solid #58a6ff; border: 1px solid #21262d; '
+                'padding: 12px 16px; border-radius: 8px; font-size: 14px; '
+                'color: #b1bac4; line-height: 1.7; white-space: pre-wrap;">'
                 + "<br>".join(tb)
                 + '</div>',
                 unsafe_allow_html=True,
@@ -830,19 +918,44 @@ def _generate_cell_description(cell_data: dict, precedents: list) -> str:
 # =============================================================================
 # PAGE CONFIG
 # =============================================================================
-st.set_page_config(page_title="Excel Model Analyzer", layout="wide", page_icon="📊")
+st.set_page_config(page_title="Excel Model Explorer", layout="wide", page_icon="📊")
 
-# Page-level styling
+# Page-level styling (dark theme - darker blue, warmer and more user-friendly)
 st.markdown("""
 <style>
-    .stApp { background-color: #f8f9fa; }
-    section[data-testid="stSidebar"] { background-color: #fff; }
-    h1 { color: #1a1a2e !important; }
-    h2, h3 { color: #1a1a2e !important; }
+    .stApp { 
+        background: linear-gradient(180deg, #0d1520 0%, #0a0f18 100%);
+    }
+    section[data-testid="stSidebar"] { 
+        background: linear-gradient(180deg, #161b22 0%, #0d1520 100%);
+        border-right: 1px solid #21262d;
+    }
+    h1 { 
+        color: #f0f6fc !important; 
+        font-weight: 600;
+        letter-spacing: -0.02em;
+    }
+    h2, h3 { 
+        color: #c9d1d9 !important; 
+        font-weight: 600;
+        border-bottom: 1px solid #21262d;
+        padding-bottom: 6px;
+        margin-top: 1.5em;
+    }
+    .stMarkdown p { color: #b1bac4; line-height: 1.6; }
+    .stCaption { color: #8b949e !important; }
     .section-label {
         font-size: 11px; text-transform: uppercase; letter-spacing: 1.5px;
-        color: #4a6cf7; font-weight: 600; margin-bottom: 4px;
+        color: #58a6ff; font-weight: 600; margin-bottom: 4px;
     }
+    div[data-testid="stExpander"] {
+        background: #161b22;
+        border: 1px solid #21262d;
+        border-radius: 8px;
+    }
+    .stSuccess { background: rgba(35, 134, 54, 0.15) !important; border-left: 4px solid #3fb950; }
+    .stWarning { background: rgba(210, 153, 34, 0.15) !important; border-left: 4px solid #d4a72c; }
+    .stInfo { background: rgba(56, 139, 253, 0.15) !important; border-left: 4px solid #58a6ff; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -856,20 +969,90 @@ if "cached_file_key" not in st.session_state:
     st.session_state.cached_file_key = None
 if "chat_open" not in st.session_state:
     st.session_state.chat_open = False
-
-st.title("📊 Excel Model Analyzer")
-st.caption("Upload an Excel file. Understand what it does in 30 seconds.")
+if "using_sample" not in st.session_state:
+    st.session_state.using_sample = False
 
 # =============================================================================
-# 1) UPLOAD
+# WELCOME & VALUE PROPOSITION
 # =============================================================================
-st.header("1) Upload Excel File(s)")
+_logo_b64 = _load_logo_base64()
+if _logo_b64:
+    st.markdown(
+        '<div style="display: flex; align-items: center; gap: 16px; margin-bottom: 4px;">'
+        f'<img src="data:image/jpeg;base64,{_logo_b64}" alt="Excel Model Explorer" '
+        'style="height: 44px; width: auto; object-fit: contain; border-radius: 6px; flex-shrink: 0;" />'
+        '<h1 style="margin: 0; font-size: 2rem; font-weight: 600; letter-spacing: -0.02em; '
+        'color: #f0f6fc; line-height: 1.2;">Excel Model Explorer</h1>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+else:
+    st.title("Excel Model Explorer")
+st.markdown(
+    '<p style="font-size: 17px; color: #58a6ff; font-weight: 500; margin-bottom: 6px;">Understand complex Excel rating models in minutes.</p>'
+    '<p style="font-size: 14px; color: #b1bac4; line-height: 1.6; margin-bottom: 8px;">'
+    'Generate documentation and identify gaps automatically. '
+    'This tool helps teams analyze Excel-based rating models and generate clear documentation, '
+    'summaries, and review points—especially when documentation is missing or the original model owner is unavailable.</p>'
+    '<p style="font-size: 12px; color: #8b949e;">No account needed. Files processed locally. Analysis typically takes 30–60 seconds.</p>',
+    unsafe_allow_html=True,
+)
+
+st.markdown("---")
+st.markdown(
+    '<p style="font-size: 13px; font-weight: 600; color: #8b949e; margin-bottom: 12px;">Why this matters</p>'
+    '<div style="display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 8px;">'
+    '<span style="background: rgba(56,139,253,0.15); color: #58a6ff; padding: 8px 14px; border-radius: 8px; font-size: 13px; border: 1px solid rgba(56,139,253,0.3);">✓ Speeds up model understanding</span>'
+    '<span style="background: rgba(35,134,54,0.15); color: #3fb950; padding: 8px 14px; border-radius: 8px; font-size: 13px; border: 1px solid rgba(35,134,54,0.3);">✓ Reduces dependency on a single expert</span>'
+    '<span style="background: rgba(210,153,34,0.15); color: #d4a72c; padding: 8px 14px; border-radius: 8px; font-size: 13px; border: 1px solid rgba(210,153,34,0.3);">✓ Supports model validation and review</span>'
+    '<span style="background: rgba(163,113,247,0.15); color: #a371f7; padding: 8px 14px; border-radius: 8px; font-size: 13px; border: 1px solid rgba(163,113,247,0.3);">✓ Helps document legacy Excel models faster</span>'
+    '</div>',
+    unsafe_allow_html=True,
+)
+st.markdown("---")
+
+# =============================================================================
+# UPLOAD
+# =============================================================================
+st.header("Upload Excel Model")
+
+# Try with sample or upload
 uploaded_files = st.file_uploader(
     "Upload Excel file(s)",
     type=["xlsx", "xlsm", "xls"],
     accept_multiple_files=True,
-    help="Supported formats: .xlsx, .xlsm (Excel with macros), .xls (legacy Excel). Upload up to 10 files."
+    help="Supported formats: .xlsx, .xlsm (Excel with macros), .xls (legacy Excel). Upload up to 10 files.",
 )
+
+# If user uploaded via widget, clear sample mode
+if uploaded_files:
+    st.session_state.using_sample = False
+
+# Try with sample or download sample
+sample_available = os.path.isfile(_SAMPLE_FILE_PATH)
+if sample_available:
+    sample_col1, sample_col2 = st.columns(2)
+    with sample_col1:
+        if not uploaded_files and st.button("Try with sample", type="secondary", use_container_width=True):
+            st.session_state.using_sample = True
+            st.rerun()
+    with sample_col2:
+        with open(_SAMPLE_FILE_PATH, "rb") as f:
+            sample_bytes = f.read()
+        st.download_button(
+            "Download sample model",
+            data=sample_bytes,
+            file_name="Financial Projections Model v6.8.4.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key="dl_sample",
+        )
+
+if st.session_state.get("using_sample") and not uploaded_files:
+    sample_file = _load_sample_file()
+    if sample_file:
+        uploaded_files = [sample_file]
+        st.info("Using sample model: **Financial Projections Model v6.8.4.xlsx**. Upload a file above to analyze your own.")
 
 if uploaded_files:
     if len(uploaded_files) > 10:
@@ -901,18 +1084,9 @@ if uploaded_files and uploaded_file is not None:
         st.session_state.cached_file_key = file_key
 
     # =========================================================================
-    # SIDEBAR: LLM Model selector
+    # SIDEBAR (model selector hidden; uses default _AVAILABLE_MODELS[0])
     # =========================================================================
     with st.sidebar:
-        st.header("LLM Model")
-        st.session_state.selected_model = st.selectbox(
-            "Select OpenAI model",
-            _AVAILABLE_MODELS,
-            index=_AVAILABLE_MODELS.index(st.session_state.selected_model),
-            key="model_selector",
-            help="gpt-4.1-mini is the default (fast & cheap). GPT-5 family is the latest generation. Higher models = better quality but slower & costlier.",
-        )
-        st.markdown("---")
         st.caption("Diagram zoom")
         st.session_state.diagram_zoom = st.select_slider(
             "Diagram size",
@@ -934,34 +1108,128 @@ if uploaded_files and uploaded_file is not None:
     _cache = st.session_state.llm_cache
 
     # =========================================================================
-    # 2) What This Model Does (LLM Summary)
+    # Business Summary
     # =========================================================================
     st.markdown("---")
-    st.markdown('<div class="section-label">Section 1</div>', unsafe_allow_html=True)
-    st.header("What This Model Does")
+    st.header("Business Summary")
 
     if "model_summary" not in _cache:
-        with st.spinner("Generating model summary..."):
+        with st.spinner("Step 2 of 3: Generating model summary..."):
             _cache["model_summary"] = generate_model_summary(parser)
+            _cache["business_goal"] = generate_business_goal(parser)
     model_summary = _cache["model_summary"]
+    business_goal = _cache.get("business_goal", "")
 
     st.markdown(
-        f'<div style="background: #fff; border-radius: 12px; padding: 24px 28px; '
-        f'border-left: 4px solid #4a6cf7; box-shadow: 0 1px 3px rgba(0,0,0,0.06); '
-        f'line-height: 1.7; font-size: 15px; color: #333;">'
+        f'<div style="background: linear-gradient(135deg, #161b22 0%, #1c2128 100%); border-radius: 12px; padding: 24px 28px; '
+        f'border: 1px solid #21262d; border-left: 4px solid #58a6ff; box-shadow: 0 2px 8px rgba(0,0,0,0.25); '
+        f'line-height: 1.7; font-size: 15px; color: #f0f6fc;">'
         f'{model_summary}</div>',
         unsafe_allow_html=True,
     )
 
+    if business_goal:
+        st.markdown(
+            f'<div style="background: #161b22; border-radius: 8px; padding: 16px 20px; margin-top: 12px; '
+            f'border: 1px solid #21262d; border-left: 3px solid #3fb950;">'
+            f'<span style="font-size: 12px; color: #8b949e; text-transform: uppercase; letter-spacing: 0.5px;">Business goal</span>'
+            f'<p style="margin: 6px 0 0 0; font-size: 14px; color: #f0f6fc; line-height: 1.5;">{business_goal}</p>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+    all_findings = parser.get_key_findings()
+    non_warning_findings = [f.replace("⚠️ ", "") for f in all_findings if not f.startswith("⚠️")]
+    if non_warning_findings:
+        st.caption("Key structure: " + " · ".join(non_warning_findings[:5]))
+
+    # Confidence indicator (blueprint built in Step 3)
+    blueprint = _cache.get("machine_blueprint")
+    if not blueprint:
+        blueprint = build_machine_blueprint(parser)
+        _cache["machine_blueprint"] = blueprint
+        st.session_state.llm_cache = _cache
+    health = parser.calculate_model_health()
+    diag = blueprint.get("diagnostics", {})
+    ambiguous = len(diag.get("ambiguous_rows", []))
+    score = health.get("score", 100)
+    param_count = len(blueprint.get("parameters", []))
+
+    # Tighter confidence logic: High = strong structure + no ambiguity; Low = weak or many ambiguous
+    if score >= 80 and ambiguous == 0:
+        conf_label, conf_color = "High", "#3fb950"
+    elif score >= 60 and ambiguous < 8:
+        conf_label, conf_color = "Medium", "#d4a72c"
+    else:
+        conf_label, conf_color = "Low", "#f85149"
+
+    # Badge-style display with clearer wording
+    conf_badge = (
+        f'<span style="display:inline-block;background:rgba(0,0,0,0.2);color:{conf_color};'
+        f'font-weight:600;font-size:13px;padding:6px 12px;border-radius:8px;'
+        f'border:1px solid {conf_color}40;">Confidence: {conf_label}</span>'
+    )
+    param_badge = (
+        f'<span style="display:inline-block;background:rgba(88,166,255,0.15);color:#58a6ff;'
+        f'font-size:13px;padding:6px 12px;border-radius:8px;'
+        f'margin-left:8px;border:1px solid #1f6feb40;">'
+        f'{param_count} assumption{"s" if param_count != 1 else ""} detected</span>'
+    )
+    if ambiguous:
+        sme_badge = (
+            f'<span style="display:inline-block;background:rgba(212,167,44,0.2);color:#d4a72c;'
+            f'font-size:13px;padding:6px 12px;border-radius:8px;margin-left:8px;'
+            f'border:1px solid #9e6a0340;">{ambiguous} flagged for review</span>'
+        )
+        sme_hint = (
+            '<span style="font-size:12px;color:#8b949e;margin-left:8px;">'
+            '(see Recommended Review Areas below)</span>'
+        )
+    else:
+        sme_badge = ""
+        sme_hint = ""
+
+    st.markdown(
+        f'<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px;">'
+        f'{conf_badge}{param_badge}{sme_badge}{sme_hint}'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    with st.expander("How to improve confidence", expanded=False):
+        st.caption("Confidence = Health score ≥ 80 and no ambiguous rows")
+        tips = []
+        if ambiguous:
+            tips.append(
+                f"**Fix {ambiguous} flagged row(s):** Rows with a label but no data/formulas in the "
+                "corresponding cells. Add values or formulas, or remove the label if unused."
+            )
+        issues = health.get("issues", [])
+        if issues:
+            tips.append("**Model health issues:** " + " · ".join(issues[:4]))
+        warnings = health.get("warnings", [])
+        if warnings:
+            tips.append("**Consider:** " + " · ".join(warnings[:4]))
+        if score < 80 and not (ambiguous or issues):
+            tips.append(
+                "**Structure:** Use clear label columns and aligned data. "
+                "Avoid circular references, broken external links, and many hidden sheets."
+            )
+        if tips:
+            for t in tips:
+                st.markdown(f"- {t}")
+        else:
+            st.info("Confidence is High. No specific improvements needed.")
+
     # =========================================================================
-    # 3) How This Model Works (Per-Group Narrative Cards + Flow Sidebar)
+    # Model Documentation
     # =========================================================================
-    st.markdown('<div class="section-label">Section 2</div>', unsafe_allow_html=True)
-    st.header("How This Model Works")
+    st.markdown("---")
+    st.header("Model Documentation")
     st.caption("Click any group to see the cells inside each sheet.")
 
     if "sheet_groups" not in _cache:
-        with st.spinner("Analyzing model structure..."):
+        with st.spinner("Step 3 of 3: Analyzing model structure..."):
             _cache["sheet_groups"] = generate_sheet_groups(parser)
             sg = _cache["sheet_groups"]
             if sg and "groups" in sg:
@@ -970,10 +1238,33 @@ if uploaded_files and uploaded_file is not None:
             else:
                 _cache["group_narratives"] = {}
                 _cache["sheet_summaries"] = {}
+            _cache["machine_blueprint"] = build_machine_blueprint(parser)
+            # User guide needs ordered groups - compute here for generation
+            _cl = parser.classify_sheets_by_role()
+            _sg = sg or {}
+            _gl = {g["name"]: g["sheets"] for g in _sg.get("groups", [])}
+            _og: list[str] = []
+            for src, tgt in _sg.get("flow", []):
+                if src not in _og:
+                    _og.append(src)
+                if tgt not in _og:
+                    _og.append(tgt)
+            for g in _sg.get("groups", []):
+                if g["name"] not in _og:
+                    _og.append(g["name"])
+            if not _og and _cl:
+                for role, label in [("input", "Inputs & Assumptions"), ("calculation", "Calculations"), ("output", "Outputs & Results")]:
+                    if _cl.get(role):
+                        _og.append(label)
+                        _gl[label] = _cl[role]
+            try:
+                _cache["user_guide"] = generate_user_guide(parser, _og, _gl, _cl, _cache["machine_blueprint"])
+            except Exception:
+                _cache["user_guide"] = ""
 
-    sheet_groups = _cache["sheet_groups"]
-    group_narratives = _cache["group_narratives"]
-    sheet_summaries = _cache["sheet_summaries"]
+    sheet_groups = _cache.get("sheet_groups", {})
+    group_narratives = _cache.get("group_narratives", {})
+    sheet_summaries = _cache.get("sheet_summaries", {})
 
     # Determine group ordering and classification badges
     classification = parser.classify_sheets_by_role()
@@ -983,10 +1274,10 @@ if uploaded_files and uploaded_file is not None:
     def _get_group_badge(sheets: list[str]) -> tuple[str, str, str, str]:
         """Return (label, bg_color, text_color, border_color) for a group badge."""
         if all(s in input_set for s in sheets):
-            return "INPUTS", "#e8f5e9", "#2e7d32", "#43a047"
+            return "INPUTS", "rgba(35, 134, 54, 0.2)", "#3fb950", "#238636"
         if all(s in output_set for s in sheets):
-            return "OUTPUTS", "#fff3e0", "#e65100", "#fb8c00"
-        return "CALCULATIONS", "#e3f2fd", "#1565c0", "#4a6cf7"
+            return "OUTPUTS", "rgba(210, 153, 34, 0.2)", "#d4a72c", "#9e6a03"
+        return "CALCULATIONS", "rgba(56, 139, 253, 0.2)", "#58a6ff", "#1f6feb"
 
     if sheet_groups and "groups" in sheet_groups and "flow" in sheet_groups:
         group_lookup = {g["name"]: g["sheets"] for g in sheet_groups["groups"]}
@@ -1011,6 +1302,17 @@ if uploaded_files and uploaded_file is not None:
                 ordered_groups.append(label)
                 group_lookup[label] = sheets
 
+    if "user_guide" not in _cache:
+        try:
+            _cache["user_guide"] = generate_user_guide(parser, ordered_groups, group_lookup, classification, blueprint)
+        except Exception:
+            _cache["user_guide"] = ""
+    user_guide = _cache.get("user_guide", "")
+
+    if user_guide:
+        with st.expander("User guide — How to use this model", expanded=True):
+            st.markdown(user_guide)
+
     # =========================================================================
     # SIDEBAR: Model Flow + Cell Explorer (second sidebar block)
     # =========================================================================
@@ -1020,25 +1322,25 @@ if uploaded_files and uploaded_file is not None:
             sheets = group_lookup.get(group_name, [])
             _, _, _, bcolor = _get_group_badge(sheets)
             st.markdown(
-                f'<div style="background: #fff; border-radius: 10px; padding: 12px 14px; '
-                f'margin-bottom: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); '
-                f'border-left: 4px solid {bcolor};">'
-                f'<div style="font-size: 12px; font-weight: 600; color: #1a1a2e;">{group_name}</div>'
-                f'<div style="font-size: 11px; color: #888; margin-top: 2px;">{", ".join(sheets)}</div>'
+                f'<div style="background: #161b22; border-radius: 10px; padding: 12px 14px; '
+                f'margin-bottom: 8px; border: 1px solid #21262d; '
+                f'border-left: 4px solid {bcolor}; box-shadow: 0 1px 4px rgba(0,0,0,0.15);">'
+                f'<div style="font-size: 12px; font-weight: 600; color: #f0f6fc;">{group_name}</div>'
+                f'<div style="font-size: 11px; color: #8b949e; margin-top: 2px;">{", ".join(sheets)}</div>'
                 f'</div>',
                 unsafe_allow_html=True,
             )
             if i < len(ordered_groups) - 1:
                 st.markdown(
-                    '<div style="text-align: center; color: #4a6cf7; font-size: 14px; '
+                    '<div style="text-align: center; color: #58a6ff; font-size: 14px; '
                     'padding: 4px 0;">▼</div>',
                     unsafe_allow_html=True,
                 )
 
         st.markdown("---")
 
-        st.header("Cell Explorer")
-        st.caption("Explore cell dependencies and details")
+        st.header("Explore cells")
+        st.caption("Cell dependencies and details")
 
         explorer_sheet = st.selectbox(
             "Sheet",
@@ -1110,6 +1412,21 @@ if uploaded_files and uploaded_file is not None:
         else:
             st.info("No cells in this sheet")
 
+    # Flow diagram (visible in main view, collapsed by default)
+    if ordered_groups and group_lookup:
+        try:
+            diagram_bytes = generate_flow_diagram_image(
+                ordered_groups, group_lookup, input_set, output_set,
+                dark_theme=True,
+            )
+            if diagram_bytes:
+                with st.expander("Model flow", expanded=False):
+                    st.caption("Visual flow of groups from inputs to outputs.")
+                    st.image(diagram_bytes, use_container_width=True)
+                st.markdown("---")
+        except Exception:
+            pass  # Fallback: no diagram if generation fails
+
     # Narrative cards (full width)
     for i, group_name in enumerate(ordered_groups):
         sheets = group_lookup.get(group_name, [])
@@ -1117,16 +1434,16 @@ if uploaded_files and uploaded_file is not None:
         narrative = group_narratives.get(group_name, "")
 
         st.markdown(
-            f'<div style="background: #fff; border-radius: 12px; padding: 20px 24px; '
-            f'margin-bottom: 16px; box-shadow: 0 2px 6px rgba(0,0,0,0.06); '
-            f'border-left: 4px solid {border_color};">'
+            f'<div style="background: linear-gradient(135deg, #161b22 0%, #1c2128 100%); border-radius: 12px; padding: 20px 24px; '
+            f'margin-bottom: 16px; border: 1px solid #21262d; '
+            f'border-left: 4px solid {border_color}; box-shadow: 0 2px 8px rgba(0,0,0,0.2);">'
             f'<h4 style="margin: 0 0 8px 0; display: flex; align-items: center; gap: 8px;">'
             f'<span style="background: {badge_bg}; color: {badge_fg}; font-size: 11px; '
             f'padding: 2px 10px; border-radius: 12px; font-weight: 600;">{badge_label}</span>'
             f'{group_name}</h4>'
-            f'<p style="font-size: 14px; color: #555; line-height: 1.6; margin: 0 0 8px 0;">'
+            f'<p style="font-size: 14px; color: #b1bac4; line-height: 1.65; margin: 0 0 8px 0;">'
             f'{narrative}</p>'
-            f'<span style="font-size: 13px; color: #888;">Sheets: {", ".join(sheets)}</span>'
+            f'<span style="font-size: 13px; color: #8b949e;">Sheets: {", ".join(sheets)}</span>'
             f'</div>',
             unsafe_allow_html=True,
         )
@@ -1141,26 +1458,99 @@ if uploaded_files and uploaded_file is not None:
                 )
 
     # =========================================================================
-    # 4) Key Findings
-    # =========================================================================
-    st.markdown('<div class="section-label">Section 3</div>', unsafe_allow_html=True)
-    st.header("Key Findings")
-
-    findings = parser.get_key_findings()
-    for finding in findings:
-        if finding.startswith("⚠️"):
-            st.warning(finding)
-        else:
-            st.markdown(f"- {finding}")
-
-    # =========================================================================
-    # Generate Documentation button
+    # Inputs and Outputs
     # =========================================================================
     st.markdown("---")
-    st.markdown('<div class="section-label">Export</div>', unsafe_allow_html=True)
+    with st.expander("Inputs and Outputs", expanded=False):
+        inp_sheets = classification.get("input", [])
+        out_sheets = classification.get("output", [])
+        calc_sheets = classification.get("calculation", [])
+        if inp_sheets:
+            st.markdown(f"**Input sheets:** {', '.join(inp_sheets)}")
+        if out_sheets:
+            st.markdown(f"**Output sheets:** {', '.join(out_sheets)}")
+        if calc_sheets:
+            st.markdown(f"**Calculation sheets:** {', '.join(calc_sheets[:10])}{'...' if len(calc_sheets) > 10 else ''}")
+        measures = blueprint.get("measures", [])
+        if measures:
+            st.markdown(f"**Key outputs ({len(measures)}):** " + ", ".join(m.get("label", "") for m in measures[:8]))
 
-    if st.button("📄 Generate Word Documentation", use_container_width=True):
-        with st.spinner("Building documentation... This may take a moment."):
+    # =========================================================================
+    # Key Assumptions
+    # =========================================================================
+    st.markdown("---")
+    with st.expander("Key Assumptions", expanded=False):
+        params = blueprint.get("parameters", [])
+        if params:
+            for p in params[:20]:
+                label = p.get("label", "Unknown")
+                sheet = p.get("sheet", "")
+                ptype = p.get("parameter_type", "")
+                st.markdown(f"- **{label}** ({sheet})" + (f" — {ptype}" if ptype else ""))
+            if len(params) > 20:
+                st.caption(f"Showing 20 of {len(params)} assumptions.")
+        else:
+            st.info("No assumptions detected. The model may use only calculated values.")
+
+    # =========================================================================
+    # Potential Gaps and Risks
+    # =========================================================================
+    st.markdown("---")
+    with st.expander("Potential Gaps and Risks", expanded=False):
+        risks = blueprint.get("risks", [])
+        if risks:
+            for r in risks[:15]:
+                severity = r.get("severity", "medium")
+                detail = r.get("detail", "")
+                cat = r.get("category", "")
+                icon = "⚠️" if severity == "high" else "•"
+                st.markdown(f"{icon} **{detail}**" + (f" ({cat})" if cat else ""))
+            if len(risks) > 15:
+                st.caption(f"Showing 15 of {len(risks)} items.")
+        else:
+            st.success("No significant gaps or risks detected.")
+
+    # =========================================================================
+    # Recommended Review Areas
+    # =========================================================================
+    st.markdown("---")
+    with st.expander("Recommended Review Areas", expanded=False):
+        review_items = []
+        for r in risks[:8]:
+            d = r.get("detail", "")
+            c = r.get("category", "")
+            if "external" in c or "External" in d:
+                review_items.append("Confirm external file dependencies are still valid")
+            elif "hidden" in c or "Hidden" in d:
+                review_items.append("Review hidden sheets for relevance")
+            elif "circular" in str(d).lower():
+                review_items.append("Validate circular references are intentional")
+            elif "ambiguous" in c:
+                review_items.append("Clarify ambiguous row structures with SME")
+            else:
+                review_items.append(f"Review: {d[:80]}{'...' if len(d) > 80 else ''}")
+        review_items = list(dict.fromkeys(review_items))  # dedupe
+        if review_items:
+            for i, item in enumerate(review_items[:8], 1):
+                st.markdown(f"{i}. {item}")
+        else:
+            st.info("No specific review areas identified.")
+
+    findings_warnings = [f for f in all_findings if f.startswith("⚠️")]
+    if findings_warnings:
+        for w in findings_warnings:
+            st.warning(w)
+
+    # =========================================================================
+    # Export
+    # =========================================================================
+    st.markdown("---")
+    st.subheader("Export")
+
+    base_name = uploaded_file.name.rsplit(".", 1)[0]
+    exp_col1, exp_col2 = st.columns(2)
+    with exp_col1:
+        if "docx_bytes" not in _cache:
             docx_buf = build_documentation(
                 parser=parser,
                 model_summary=model_summary,
@@ -1168,13 +1558,52 @@ if uploaded_files and uploaded_file is not None:
                 group_narratives=group_narratives,
                 sheet_summaries=sheet_summaries,
                 filename=uploaded_file.name,
+                business_goal=_cache.get("business_goal", ""),
+                user_guide=_cache.get("user_guide", ""),
             )
-        base_name = uploaded_file.name.rsplit(".", 1)[0]
+            _cache["docx_bytes"] = docx_buf.getvalue()
         st.download_button(
-            label="⬇️ Download Documentation (.docx)",
-            data=docx_buf,
+            label="Download full documentation (.docx)",
+            data=_cache["docx_bytes"],
             file_name=f"{base_name}_documentation.docx",
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            use_container_width=True,
+            key="dl_full",
+        )
+    with exp_col2:
+        assumptions_list = [p.get("label", "") for p in blueprint.get("parameters", [])[:5]]
+        risks_list = [r.get("detail", "") for r in blueprint.get("risks", [])[:5]]
+        review_list = []
+        for r in risks[:5]:
+            d = r.get("detail", "")
+            c = r.get("category", "")
+            if "external" in c:
+                review_list.append("Confirm external file dependencies")
+            elif "hidden" in c:
+                review_list.append("Review hidden sheets")
+            elif "circular" in str(d).lower():
+                review_list.append("Validate circular references")
+            elif "ambiguous" in c:
+                review_list.append("Clarify ambiguous structures with SME")
+            else:
+                review_list.append(d[:60] + ("..." if len(d) > 60 else ""))
+        review_list = list(dict.fromkeys(review_list))
+        one_page_buf = build_one_page_summary(
+            model_summary=model_summary,
+            filename=uploaded_file.name,
+            assumptions=assumptions_list or None,
+            risks=risks_list or None,
+            review_areas=review_list or None,
+            business_goal=_cache.get("business_goal", ""),
+            user_guide=_cache.get("user_guide", ""),
+        )
+        st.download_button(
+            label="Download one-page summary (.docx)",
+            data=one_page_buf,
+            file_name=f"{base_name}_summary.docx",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            use_container_width=True,
+            key="dl_onepage",
         )
 
     st.markdown("---")
@@ -1182,7 +1611,7 @@ if uploaded_files and uploaded_file is not None:
     # =========================================================================
     # TECHNICAL DETAILS -- everything below is collapsed by default
     # =========================================================================
-    with st.expander("🔧 Technical Details", expanded=False):
+    with st.expander("Detailed Technical View", expanded=False):
 
         is_xlsm = uploaded_file.name.lower().endswith('.xlsm')
         tab_labels = ["Summary", "Health", "Dependencies", "Sheet Details", "Export"]
@@ -1298,17 +1727,17 @@ if uploaded_files and uploaded_file is not None:
             st.subheader("Export Report")
             markdown_report = parser.export_to_markdown()
             st.download_button(
-                label="📥 Download Markdown Report",
+                label="Download Markdown report",
                 data=markdown_report,
                 file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_analysis.md",
                 mime="text/markdown",
             )
 
             st.divider()
-            st.subheader("Export Blueprint (Machine)")
+            st.subheader("Structured data export")
 
             if "machine_blueprint" not in _cache:
-                with st.spinner("Building machine blueprint..."):
+                with st.spinner("Building analysis..."):
                     _cache["machine_blueprint"] = build_machine_blueprint(parser)
                     st.session_state.llm_cache = _cache
 
@@ -1321,9 +1750,9 @@ if uploaded_files and uploaded_file is not None:
             c3.metric("Measures", len(machine_blueprint.get("measures", [])))
 
             st.download_button(
-                label="📥 Download Machine Blueprint (.json)",
+                label="Download structured data (.json)",
                 data=blueprint_json,
-                file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_machine_blueprint.json",
+                file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_structure.json",
                 mime="application/json",
             )
 
@@ -1334,9 +1763,9 @@ if uploaded_files and uploaded_file is not None:
                 st.session_state.llm_cache = _cache
 
             st.download_button(
-                label="📥 Download Human Blueprint (.md)",
+                label="Download technical documentation (.md)",
                 data=_cache["human_blueprint_md"],
-                file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_human_blueprint.md",
+                file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_technical.md",
                 mime="text/markdown",
             )
 
@@ -1361,6 +1790,21 @@ if uploaded_files and uploaded_file is not None:
                     st.warning("VBA macros can modify cells dynamically.")
                     for proc in vba_summary["procedures"]:
                         st.write(f"**{proc['type']} {proc['name']}** ({proc['module']}): {proc['description']}")
+
+    # =========================================================================
+    # Export .md (below Technical View)
+    # =========================================================================
+    st.markdown("---")
+    if "human_blueprint_md" not in _cache:
+        _cache["human_blueprint_md"] = render_human_blueprint_markdown(blueprint)
+        st.session_state.llm_cache = _cache
+    st.download_button(
+        "Export .md",
+        data=_cache["human_blueprint_md"],
+        file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_documentation.md",
+        mime="text/markdown",
+        key="dl_md",
+    )
 
     # =========================================================================
     # FLOATING CHAT ASSISTANT
@@ -1398,7 +1842,7 @@ if uploaded_files and uploaded_file is not None:
             header_cols = st.columns([6, 1])
             with header_cols[0]:
                 st.markdown(
-                    '<p style="font-size: 15px; font-weight: 700; color: #4a6cf7; '
+                    '<p style="font-size: 15px; font-weight: 700; color: #58a6ff; '
                     'margin: 0;">Model Assistant</p>',
                     unsafe_allow_html=True,
                 )
@@ -1475,7 +1919,7 @@ if uploaded_files and uploaded_file is not None:
 
         chat_panel.float(
             "position: fixed; bottom: 2rem; right: 2rem; width: 28rem; "
-            "background-color: white; border-radius: 16px; padding: 1.2rem; "
+            "background-color: #1a1d24; border-radius: 16px; padding: 1.2rem; "
             "box-shadow: 0 8px 32px rgba(0,0,0,0.15); "
             "border: 1px solid #e0e0e0; z-index: 998;"
         )

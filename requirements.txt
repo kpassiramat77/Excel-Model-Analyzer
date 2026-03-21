@@ -4,6 +4,7 @@ pandas
 xlrd
 streamlit-agraph
 networkx
+pydot
 oletools
 openai
 python-docx
